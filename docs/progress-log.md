@@ -5433,3 +5433,35 @@ passed. Staged with `env.txt` from `profiles/hardware-ab.env` (three states, 6 s
 
 **Console test:** one session from the 4-core forwarder, the Gungan route (hub, A, B, C, hub), about 5 minutes in
 `Gungan_B`/`C`. Docked if possible; handheld also tells. It decides whether `y` (or `yf`) joins the default.
+
+## Run 129: log138 on the console (handheld, 2 December 2026)
+
+One session (`run129-log138`), handheld (GPU 460.8, memory 1331.2 MHz), 4-core forwarder (mask 0xF). Route: the hub,
+`Gungan_A`, `B`, `C`, the hub. No crash. Three states alternating every 6 s: base, `y`, `yf`. Only 69 s of heavy play
+(13 visits), so the FPS intervals are wide.
+
+**The mechanism works on the console.** Big IBs ended on core 0/1/2 (`[ASYNCWALK]`, per window): base almost all on core
+1; `y` mostly on core 0 (for example 487/122, 470/127); `yf` spread over the three cores (for example 445/79/115).
+
+**Heavy frames (1300+ draws):**
+
+| | Base | `y` | `yf` |
+| --- | --- | --- | --- |
+| `[CHAIN]` VdSwap walk, p50 of the window medians | 5.9 ms (15 windows) | 4.7 ms (10) | 4.5 ms (13) |
+| `[CHAIN]` swap-to-swap, same | 29.4 ms | 25.9 ms | 28.0 ms |
+| FPS by state (`ab_factorial.py`) | 33.0 | 33.4 | 34.9 |
+| Audio played | 100 % | 99 % | 100 % |
+
+- Letter effects, load-matched: `y` +3.4 % (90 %: -4.0 to +8.9), `f` +5.1 % (-0.1 to +12.0). Neither is shown.
+- `[THREADCPU]` per heavy replay is unchanged: render 14.8-16.6 ms, main 18.3-21.8, Mesa's worker 10.9-13.0, walker
+  11.4-13.0 in every state. So `y` changes where the walker runs, not how much it costs.
+- `[GLSPAN]` windows with over 18 ms of GPU: idle gap 0.0 ms in all three states (GPU 21.8-23.5 ms). In handheld the GPU
+  stays the limit of the heaviest frames, so a shorter VdSwap wait can show only where the GPU has slack.
+
+**Decision:** `y` joins the base (`player.env`, `hardware-ab.env`, `emulator.env`). The direct timing shows a shorter
+wait (about 1.2 ms per heavy frame) with no cost in thread CPU or audio. `yf` does not: its wait is like `y`'s, and the
+walker would share core 2 with the audio guest thread and Mesa's worker for no measured benefit. A docked session would
+show `y` where the GPU has slack.
+
+**Build `0.0.99-log139`:** log138 with `y` in the built-in player settings. NRO `86e4f6b4…`, ELF kept privately; staged
+with the normal `env.txt` (one state). No dedicated test needed.

@@ -409,6 +409,8 @@ extern "C" void lsw_core_load_start() {
 }
 // [SCHEDPROF] cpu= (kernel_stubs.cpp): the calling thread's handle, and a thread's CPU time across all cores.
 extern "C" uint64_t lsw_thread_token() { return threadGetCurHandle(); }
+// log138 [ASYNCWALK]: the core the calling thread runs on now (where a big IB's off-turn walk ended, with A/B state y).
+extern "C" int lsw_current_core() { return int(svcGetCurrentProcessorNumber()); }
 extern "C" uint64_t lsw_thread_cpu_ns(uint64_t token) {
     uint64_t ticks = 0;
     if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, Handle(token), UINT64_MAX))) return 0;

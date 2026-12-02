@@ -5397,3 +5397,39 @@ emu_test.py passes both on. It also copies the emulator's own log (crash stack a
 ryujinx.log, because Ryubing keeps only its last few logs. Check: the quick route with `--cores 8 --vsync` played the
 same game as baseline "main" (796 frames), work within 2.2 %, done in 195.8 s (recent runs: 170-202 s). Ryujinx's
 logging was left as it is: about 4 KB per run, nothing to save there.
+
+## log138: the off-turn walk may also take core 0 (A/B state `y`)
+
+**Why (run 122's heavy frames, read again):**
+- The frame is the game (about 18-22 ms) plus the main thread waiting in `VdSwap` for the walk (`[CHAIN]` "VdSwap walk",
+  p50 6.4-14 ms per 60-frame window, about 7 ms typical).
+- That wait is `walk_wait_other`, a condition-variable wait with the turn released. `[ASYNCWALK]` puts VdSwap's own join at
+  0.05 ms and its own walk at nothing (all 204 swap walks empty). So the main thread waits for the walker's big IBs, and
+  core 0 is idle meanwhile.
+- The walker was off the turn for 5.7 of about 6 s of wall time, but got 13.5 ms of CPU per heavy replay. It runs on core 1
+  at 0x3D, below the render thread (0x3B, 15.2 ms per replay), so it walks mostly when the render thread waits.
+- Core 3 (state `t`) was -14.5 % in run 122, and core 2 alone (state K) -12 % in run 47.
+
+**Change (`kernel_stubs.cpp`, `walk_off_enter`):** with `y`, the off-turn walk's core mask is cores 0 and 1 (ideal core 1),
+at the same priority. Every guest thread (0x3B) still runs ahead of it on core 0. The kernel moves it there only when
+nothing else wants that core: in a heavy frame, mostly while the main thread waits for it. `y` with `f`: cores 0, 1 and 2.
+- `[ASYNCWALK]` now counts on which core each big IB's off-turn walk ended (`lsw_current_core`, `platform_switch.cpp`).
+- Without `y` nothing changes.
+
+**Emulator, quick route, three states alternating** (`MAPXSHNLUBIkhwregdqn`, `+y`, `+yf`):
+- First try: the known boot hang (scheduler stuck on the I/O thread `824FD9A8` before the first `[ABCYCLE]`, so before
+  any state applied). Second try: done, same game (hub 796 frames), work within noise except hub guest calls +8.5 %.
+- Big IBs ended on core 0/1/2: base 0/1 only; `y` 60-80 % on core 0; `yf` spread over cores 0, 1 and 2. The mechanism
+  works there. `[CHAIN]` VdSwap walk p50: base 12-22 ms, `y` 10-16 ms, `yf` 12.5-20.6 ms. These are PC times and do not
+  measure the X1. Ryubing gives the process mask 0x7, so `yf` used all of its cores.
+
+**What to expect on the console:** a shorter VdSwap wait and swap-to-swap in `y`/`yf`. Handheld is capped by the GPU at
+about 25.4 ms per heavy frame (run 121), so about +10 % at most there; docked has GPU slack. Watch `[AUDIO]`: in `yf` the
+walker shares core 2 with the audio guest thread and Mesa's worker, though below both.
+
+**Build `0.0.99-log138`** (`build-nvpgo`, PGO use; `kernel_stubs.cpp`, `gl_backend.cpp` and `platform_switch.cpp`
+changed, so their changed functions lost their counts). NRO `eaae967c…`, ELF kept privately. `validate_tcs360_switch.py`
+passed. Staged with `env.txt` from `profiles/hardware-ab.env` (three states, 6 s each).
+
+**Console test:** one session from the 4-core forwarder, the Gungan route (hub, A, B, C, hub), about 5 minutes in
+`Gungan_B`/`C`. Docked if possible; handheld also tells. It decides whether `y` (or `yf`) joins the default.

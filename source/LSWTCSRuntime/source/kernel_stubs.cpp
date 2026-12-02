@@ -1673,6 +1673,15 @@ extern "C" void lsw_walk_prio_set(int prio) { g_walk_prio_ab.store(prio, std::me
 // the walker about 3 ms per frame.
 static std::atomic<int> g_walk_float_ab{0};
 extern "C" void lsw_walk_float_set(int on) { g_walk_float_ab.store(on, std::memory_order_relaxed); }
+// A/B state y (log138): the off-turn walk may also run on core 0. Run 122's heavy frames: the walker was off the turn about 95 % of
+// the wall time but got only 13.5 ms of CPU in a 28 ms frame, because the render thread (0x3B) keeps core 1 ahead of it (0x3D). The
+// main thread then blocks about 7 ms in VdSwap (walk_wait_other, a condition-variable wait), and core 0 sits idle meanwhile. With y
+// the walker's mask is cores 0 and 1 (ideal 1) at the same priority: every guest thread (0x3B) still preempts it on core 0, and the
+// kernel moves it to core 0 only when nothing else wants that core. With f as well: cores 0, 1 and 2.
+static std::atomic<int> g_walk_core0_ab{0};
+extern "C" void lsw_walk_core0_set(int on) { g_walk_core0_ab.store(on, std::memory_order_relaxed); }
+extern "C" __attribute__((weak)) int lsw_current_core() { return -1; }   // Switch: platform_switch.cpp
+static std::atomic<uint64_t> g_wo_end_core[5];   // [ASYNCWALK]: big IBs whose off-turn walk ended on core 0-3 (4: unknown)
 extern "C" __attribute__((weak)) void lsw_offcore_begin_mask(int, unsigned, int) {}   // Switch: platform_switch.cpp
 // A/B state t (log125): the ring walker on core 3 (lsw_walk_core_set(3)) at 0x2D (LSWTCS_WALKCORE3_PRIO). Run 121's heavy frames:
 // core 1 carried the render thread (14.7 ms CPU) and the walker (13.8 ms, at 0x3D below render) in a 28.6 ms frame, the main
@@ -1720,12 +1729,15 @@ static void walk_off_enter() {
         if (visitor && lsw_core3_active()) wprio = core3_prio;
         else core = core_env;   // keeps w's priority, as without t
     }
-    if (g_walk_float_ab.load(std::memory_order_relaxed)) lsw_offcore_begin_mask(1, 6u, wprio);
+    const unsigned float_mask = (g_walk_float_ab.load(std::memory_order_relaxed) ? 6u : 0u) |
+                                (g_walk_core0_ab.load(std::memory_order_relaxed) ? 3u : 0u);   // f: cores 1-2; y: cores 0-1
+    if (float_mask) lsw_offcore_begin_mask(1, float_mask, wprio);
     else lsw_offcore_begin_on(core, wprio);
     t_walk_off = true;
 }
 static void walk_off_leave() {
     if (!t_walk_off) return;
+    { const int c = lsw_current_core(); ++g_wo_end_core[c >= 0 && c < 4 ? c : 4]; }
     t_walk_off = false;
     lsw_offcore_end();
     const auto t0 = std::chrono::steady_clock::now();
@@ -8137,11 +8149,15 @@ extern "C" void lsw_walk_sites_report(const char* state) {
     l_awk = g_aw_kicks; l_aww = g_aw_walks; l_awns = g_aw_walk_ns;
     static uint64_t l_ib[3], l_off = 0, l_rejoin = 0;
     const uint64_t ib[3] = {g_ib_ns[0].load(), g_ib_ns[1].load(), g_ib_ns[2].load()}, off = g_wo_off_ns.load(), rejoin = g_wo_rejoin_ns.load();
-    static uint64_t l_kh = 0, l_srh = 0, l_reh = 0, l_ref = 0;
+    static uint64_t l_kh = 0, l_srh = 0, l_reh = 0, l_ref = 0, l_ec[5];
+    uint64_t ec[5];
+    for (int i = 0; i < 5; ++i) { const uint64_t v = g_wo_end_core[i].load(); ec[i] = v - l_ec[i]; l_ec[i] = v; }
     printf("[ASYNCWALK] state %s: IB work by thread, main %.1f ms, walker %.1f ms, other %.1f ms | off the turn in big IBs %.1f ms, then waiting for the turn back %.1f ms | "
-           "kick hand-offs %llu | fence waits released mid-walk %llu | ring waits released past the window %llu, fell back %llu\n", state, (ib[0] - l_ib[0]) / 1e6,
+           "kick hand-offs %llu | fence waits released mid-walk %llu | ring waits released past the window %llu, fell back %llu | "
+           "big IBs ended on core 0/1/2/3/? %llu/%llu/%llu/%llu/%llu\n", state, (ib[0] - l_ib[0]) / 1e6,
            (ib[1] - l_ib[1]) / 1e6, (ib[2] - l_ib[2]) / 1e6, (off - l_off) / 1e6, (rejoin - l_rejoin) / 1e6, (unsigned long long)(g_aw_kick_handoffs - l_kh),
-           (unsigned long long)(g_seg_read_hits - l_srh), (unsigned long long)(g_ring_early_hits - l_reh), (unsigned long long)(g_ring_early_fallbacks - l_ref));
+           (unsigned long long)(g_seg_read_hits - l_srh), (unsigned long long)(g_ring_early_hits - l_reh), (unsigned long long)(g_ring_early_fallbacks - l_ref),
+           (unsigned long long)ec[0], (unsigned long long)ec[1], (unsigned long long)ec[2], (unsigned long long)ec[3], (unsigned long long)ec[4]);
     l_kh = g_aw_kick_handoffs; l_srh = g_seg_read_hits; l_reh = g_ring_early_hits; l_ref = g_ring_early_fallbacks;
     {
         static uint64_t a[9];

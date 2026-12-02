@@ -73,6 +73,7 @@ extern "C" void lsw_hsio_nowait_set(int on);  // kernel_stubs.cpp
 extern "C" void lsw_walk_prio_set(int prio);  // kernel_stubs.cpp
 extern "C" void lsw_walk_lean_set(int on);     // kernel_stubs.cpp, state n (log126)
 extern "C" void lsw_walk_float_set(int on);   // kernel_stubs.cpp
+extern "C" void lsw_walk_core0_set(int on);   // kernel_stubs.cpp, state y (log138)
 extern "C" void lsw_ring_early_set(int on);   // kernel_stubs.cpp
 extern "C" volatile int lsw_nvc0_cb_dedupe;   // mesa_cbdedupe_edits.py
 extern "C" volatile int lsw_nvc0_zcull;       // mesa_zcull_edits.py
@@ -3474,6 +3475,7 @@ void ab_cycle_tick() {
     lsw_ring_early_set(has('r'));   // r: the ring-space wait ends once the reader is past the window (ring_window_wait)
     lsw_walk_lean_set(has('n'));    // n (log126): no tile-skip capture or register hash in the walk (kernel_stubs.cpp)
     lsw_walk_float_set(has('f'));   // f: the off-turn walk on core 1 or 2, whichever has time
+    lsw_walk_core0_set(has('y'));   // y (log138): the off-turn walk may also take core 0 while the guest threads leave it idle
     lsw_nvc0_cb_dedupe = has('B');   // B: nouveau skips constant buffer binds that change nothing (mesa_cbdedupe_edits.py)
     lsw_nvc0_zcull = has('c');   // c (log62): ZCULL set up in nouveau (mesa_zcull_edits.py); out after run 62, exact but no gain
     g_quad_tris = has('q');   // q (log63): quad lists as indexed triangles, without the quad geometry shader (quad_expand_frame)

@@ -5755,3 +5755,7 @@ probe printed 1, 14 and 0 slow submits (118-437 ms); launch 2 had two bursts, 2.
 change and none of our GPU memory work coincides with it, and the GPU service keeps answering. What holds the GPU is outside what
 these probes see: power management, or another user of the GPU. The 3 docked sessions archived (older builds) have no such stall.
 A docked launch of these builds has not been made.
+
+**Decision (6 December 2026):** the title menu's handheld stall is left as a known issue (`docs/known-issues.md`), since what
+holds the GPU is outside the port. `LSWTCS_GPUPROBE` leaves `hardware-ab.env`; the probe stays in the code, off by default.
+No new build: log143 with the probe off behaves as log142's game.

@@ -98,6 +98,8 @@ play they keep the Xbox 360 positions: the bottom button (B on the Switch) jumps
 
 - **The movie that plays when the title screen is left idle** can stay black when it plays a second time and the game
   starts a new movie player. The game keeps running: press a button to go on.
+- **The title menu can stutter for its first ~20 seconds** in handheld mode, more in some launches than others. It passes
+  on its own.
 
 The full list, with the technical detail for contributors, is in [docs/known-issues.md](docs/known-issues.md).
 

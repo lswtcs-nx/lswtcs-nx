@@ -39,6 +39,24 @@ correctly.
 Evidence: [progress-log.md](progress-log.md), "Run 85" to "Log 88", "log127", "Run 122", "log129", "Run 123", "log130", "log131", "Run 124", "log132", "Run 125", "log133", "Run 126", "log134", "log135", "Run 127", "log136", "log137" and "Run 128", and
 [history/2026-11-01-handoff/ISSUES.md](history/2026-11-01-handoff/ISSUES.md), issue 3.
 
+## Title menu stutters for the first ~20 s on handheld
+
+Some handheld launches have 100-600 ms hitches on the title menu in their first ~20 s (up to about 6 s lost in all);
+others have almost none. Runs 131-133 measured it on the console:
+
+- The game's GPU submits wait while the GPU itself is unavailable: during each stall the GPU service answers a host1x
+  syncpoint read in under ~1 ms, while a call that needs the GPU (`nvGpuGetTimestamp`) waits out the whole stall. The GPU
+  was idle or finishing the previous submit when each began, and the game ran at 60 FPS just before.
+- Ruled out: the saved-program reads at boot (run 131: same reads, twentyfold spread in stall time), GPU and memory clock
+  changes (run 133: none, but a change inside one stall would not be seen), and the port's own GPU memory work (run 133:
+  none of it slow beside a stall).
+- What holds the GPU is outside the port: likely the console's power management or another user of the GPU. The 3
+  archived docked sessions (older builds) had no such stall; docked launches of the current builds were not made.
+
+Not being worked on for now. The probe stays in the code, off by default: `LSWTCS_GPUPROBE=1` prints `[GPUPROBE]`, read
+with `tools/boot_ab.py` (`--by mode` compares handheld and docked). Evidence: [progress-log.md](progress-log.md),
+"Run 131" to "Run 133".
+
 ## Heavy scenes on handheld run at about 30 FPS
 
 The GPU limits them on handheld, at Nintendo's 460.8 MHz handheld configuration. Docked, the limit is the chain from

@@ -15,7 +15,22 @@
 
 struct LswGpuRange { uint32_t phys; uint32_t size; uint32_t arena_off; };
 
+// log140 (from lotr360-nx build 231): tag for a draw record built without its zero fill (kernel_stubs.cpp's record site zeroes all
+// but the texture and sampler tables under the A/B letter 'a').
+struct LswNoInit {};
+// log140 (from lotr360-nx build 231): put_block outcomes per constant kind (0 sys, 1 VS floats, 2 PS floats, 3 bool/loop, 4 fetch,
+// 5 derived fetch): [0] token match, [1] compare equal, [2] compare differs, [3] no candidate (first of its kind or other sizes),
+// [4] bytes compared, [5] compare skipped (new token, see below). Read and reset by LSWTCS_PREPPROF's [RECPROF] lines.
+inline uint64_t g_lsw_pb_stat[6][6];
+// log140 's' (from lotr360-nx build 231): kinds whose block, once its token is new, almost never equals the previous block of that
+// kind go straight to the copy. Which kinds: measured on TCS (emulator, Gungan quick route, [RECPROF] block kind lines): VS floats
+// 1.1 % and fetch 1.0 % of such compares equal, skipped; derived fetch 20.5 % (LOTR skips it), sys 47.5 %, PS floats 95.2 %, kept.
+inline bool g_lsw_pb_skip_on = false;
+constexpr bool kLswPbSkipKind[6] = {false, true, false, false, true, false};
+
 struct LswGpuDrawRec {
+  LswGpuDrawRec() = default;                 // still trivial: `LswGpuDrawRec r{}` and emplace_back() zero everything, as before
+  explicit LswGpuDrawRec(LswNoInit) {}       // members left uninitialised (the caller fills them)
   // 0 = draw, 1 = EDRAM resolve (only the rt / rs_* fields are meaningful).
   uint32_t kind;
   // EDRAM render target state: RB_SURFACE_INFO, RB_COLOR_INFO (of RT 0, or of the resolve
@@ -146,11 +161,18 @@ struct LswGpuFrame {
   // draw copying its own ~20 KB made the arena ~3 MB/frame). dedup=false always appends.
   // token: see LswGpuDraw::cb_token. A block written without one (0) cannot be matched by token.
   uint32_t put_block(int kind, uint32_t total, const void* a, uint32_t na, const void* b, uint32_t nb, bool dedup, uint32_t token = 0) {
+    uint64_t* st = g_lsw_pb_stat[kind < 6 ? kind : 5];
     if (dedup && cb_last_off[kind] != ~0u && cb_last_total[kind] == total && cb_last_na[kind] == na && cb_last_nb[kind] == nb) {
-      if (token && cb_last_token[kind] == token) return cb_last_off[kind];
-      const uint8_t* p = arena.data() + cb_last_off[kind];
-      if ((!na || std::memcmp(p, a, na) == 0) && (!nb || std::memcmp(p + na, b, nb) == 0)) { cb_last_token[kind] = token; return cb_last_off[kind]; }
-    }
+      if (token && cb_last_token[kind] == token) { ++st[0]; return cb_last_off[kind]; }
+      if (token && g_lsw_pb_skip_on && kind < 6 && kLswPbSkipKind[kind]) { ++st[5]; goto copy; }
+      {
+        const uint8_t* p = arena.data() + cb_last_off[kind];
+        st[4] += na + nb;
+        if ((!na || std::memcmp(p, a, na) == 0) && (!nb || std::memcmp(p + na, b, nb) == 0)) { ++st[1]; cb_last_token[kind] = token; return cb_last_off[kind]; }
+        ++st[2];
+      }
+    } else ++st[3];
+  copy:
     uint32_t padded = (total + 255u) & ~255u;
     uint32_t off = alloc_uninit(padded);
     uint8_t* p = arena.data() + off;

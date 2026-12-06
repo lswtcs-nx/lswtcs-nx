@@ -5872,6 +5872,38 @@ static void gpu_shm_carry_uploads(const LswGpuFrame& from, LswGpuFrame& to) {
     static uint64_t n = 0; if (++n <= 10 || (n % 1000) == 0)
         dbg_ram("[SHMRES] published frame replaced before replay (#%llu): %zu uploads carried over\n", (unsigned long long)n, to.prelude.size());
 }
+// log140: three cuts taken from the LEGO LOTR port (lotr360-nx, builds 229-231; console gameplays 21 and 23 there), each behind an
+// A/B letter (gl_backend.cpp) and an environment switch.
+// '!': the generated flush-to-zero toggles read this mask (workspace-tools/tune_tcs360_context.py --flush-mask rewrites
+// ppc_context.h). FlushMask = the toggles as generated; 0 = FZ stays off and no toggle writes FPCR (VMX float ops then keep
+// denormals where the 360 flushes them). LSWTCS_FPCRFIXED=1: 0 in every state; =0: as generated in every state, '!' included.
+extern "C" uint32_t lsw_flush_mask = uint32_t(PPCFPSCRRegister::FlushMask);
+extern "C" void lsw_flush_ab_set(int on) {
+    static const int env = [] { const char* e = getenv("LSWTCS_FPCRFIXED"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    const bool fixed = env >= 0 ? env == 1 : on != 0;
+    __atomic_store_n(&lsw_flush_mask, fixed ? 0u : uint32_t(PPCFPSCRRegister::FlushMask), __ATOMIC_RELAXED);
+    static int shown = -1;
+    if (int(fixed) != shown) {
+        shown = int(fixed);
+        printf("[FPCRFIXED] %s\n", fixed ? "FZ stays off, the flush toggles never write FPCR" : "flush toggles as generated");
+        fflush(stdout);
+    }
+}
+// 'a': the draw record zeroed over its head and tail only (see the record site). Without 'a', or with LSWTCS_RECZERO=1: the whole
+// 1,776 B, as before.
+static_assert(offsetof(LswGpuDrawRec, ps_writes_depth) == offsetof(LswGpuDrawRec, vs_smp) + sizeof(LswGpuDrawRec::vs_smp),
+              "the partial zero fill assumes the tables end right before ps_writes_depth");
+static_assert(offsetof(LswGpuDrawRec, ps_tex_fetch) == offsetof(LswGpuDrawRec, vs_smp_count) + sizeof(uint32_t),
+              "the counts must lie in the zeroed head, right before the tables");
+static std::atomic<int> g_reczero_part_ab{0};
+extern "C" void lsw_reczero_ab_set(int on) { g_reczero_part_ab.store(on ? 1 : 0, std::memory_order_relaxed); }
+static inline bool lsw_reczero_partial() {
+    static const bool full = [] { const char* e = getenv("LSWTCS_RECZERO"); return e && e[0] == '1'; }();
+    return !full && g_reczero_part_ab.load(std::memory_order_relaxed);
+}
+// 's' (half of it; gl_bridge.cc has the other): put_block's compare skipped for kinds whose blocks, once their token is new, almost
+// never equal the previous block (lsw_gpu_frame.h kLswPbSkipKind).
+extern "C" void lsw_pbskip_set(int on) { g_lsw_pb_skip_on = on != 0; }
 // Returns true if the draw was recorded (caller then skips the CPU XVS path).
 static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t dma_size,
                                  const uint8_t* inline_idx, uint32_t inline_words, uint32_t edram_mode);
@@ -5946,7 +5978,15 @@ static const char* tskip_content_differs(const LswGpuFrame& f, const LswGpuDrawR
     if (a.topology != b.topology || a.vertex_count != b.vertex_count || a.ib_count != b.ib_count || a.ib_32bit != b.ib_32bit || a.ib_shm != b.ib_shm) return "draw size";
     if (a.cb_sys_size != b.cb_sys_size || a.cb_vsf_size != b.cb_vsf_size || a.cb_psf_size != b.cb_psf_size || a.range_count != b.range_count) return "block sizes";
     if (a.blendcontrol != b.blendcontrol || a.color_mask != b.color_mask || a.depthcontrol != b.depthcontrol || a.sc_mode_cntl != b.sc_mode_cntl) return "fixed-function state";
-    if (!fields(offsetof(LswGpuDrawRec, ps_tex_count), offsetof(LswGpuDrawRec, tile_repeat))) return "textures or samplers";
+    // log140: the tables only below their counts ('a' leaves the rest unzeroed); the counts and ps_writes_depth in full.
+    if (!fields(offsetof(LswGpuDrawRec, ps_tex_count), offsetof(LswGpuDrawRec, ps_tex_fetch)) || a.ps_writes_depth != b.ps_writes_depth ||
+        std::memcmp(a.ps_tex_fetch, b.ps_tex_fetch, std::min<uint32_t>(a.ps_tex_count, 32)) ||
+        std::memcmp(a.ps_tex_dim, b.ps_tex_dim, std::min<uint32_t>(a.ps_tex_count, 32)) ||
+        std::memcmp(a.vs_tex_fetch, b.vs_tex_fetch, std::min<uint32_t>(a.vs_tex_count, 32)) ||
+        std::memcmp(a.vs_tex_dim, b.vs_tex_dim, std::min<uint32_t>(a.vs_tex_count, 32)) ||
+        std::memcmp(a.ps_smp, b.ps_smp, std::min<uint32_t>(a.ps_smp_count, 32) * sizeof(LswGpuSamplerBinding)) ||
+        std::memcmp(a.vs_smp, b.vs_smp, std::min<uint32_t>(a.vs_smp_count, 32) * sizeof(LswGpuSamplerBinding)))
+        return "textures or samplers";
     if (!block(a.cb_vsf_off, b.cb_vsf_off, a.cb_vsf_size)) return "vertex constants";
     if (!block(a.cb_psf_off, b.cb_psf_off, a.cb_psf_size)) return "pixel constants";
     if (!block(a.cb_bool_off, b.cb_bool_off, 40 * 4)) return "bool and loop constants";
@@ -6312,7 +6352,16 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
 #endif
         }
     }
-    LswGpuDrawRec& r = f.draws.emplace_back();   // built in place (zeroed once): a local copied in was 2 x 1760 B per draw
+    // Built in place: a local copied in was 2 x 1760 B per draw. log140 'a' (from lotr360-nx build 231): zero all but the texture and
+    // sampler tables (1,408 of the 1,776 B), which every reader reads only below ps/vs_tex_count and ps/vs_smp_count (zeroed here, set
+    // below): gpu_xedraw, the frame capture, gl_backend (ps_tex_fetch[0] only with a texture), tskip_content_differs. Run 129: memset
+    // was 3.9 % of the ring walker's heavy-frame samples. The capture file's bytes past the counts are no longer zero (not read).
+    LswGpuDrawRec& r = f.draws.emplace_back(LswNoInit{});
+    if (!lsw_reczero_partial()) std::memset(&r, 0, sizeof r);
+    else {
+        std::memset(&r, 0, offsetof(LswGpuDrawRec, ps_tex_fetch));
+        std::memset(&r.ps_writes_depth, 0, sizeof r - offsetof(LswGpuDrawRec, ps_writes_depth));
+    }
     r.kind = 0; r.edram_mode = edram_mode;
     if (g_imlog_left > 0) { printf("[IMLOG]   draw mode=%u prim=%u n=%u vs=0x%08X key=%016llX ps=0x%08X/%u ps_ok=%d pskey=%016llX cmask=0x%X\n", edram_mode, initiator & 0x3F, initiator >> 16,
                                    g_vs_addr, (unsigned long long)d.vs_key, g_ps_addr, g_ps_size, ps_ok ? 1 : 0, (unsigned long long)d.ps_key, g_xe_regs[0x2104]); fflush(stdout); }
@@ -6521,6 +6570,12 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
                    rp_consts / 1e3 / 20000, rp_tail / 1e3 / 20000, sizeof(LswGpuDrawRec));
             printf("[RECPROF]   reused from the previous draw (%%): sys %.0f vsf %.0f psf %.0f bool %.0f fetch %.0f; VS floats %.0f B avg, %.0f%% with 256 (8 KB block)\n",
                    rp_hit[0] / 200.0, rp_hit[1] / 200.0, rp_hit[2] / 200.0, rp_hit[3] / 200.0, rp_hit[4] / 200.0, rp_vsf_bytes / 20000.0, rp_vsf_big / 200.0);
+            for (int k = 0; k < 6; ++k) {   // log140 (from lotr360-nx build 231): put_block outcomes per kind (lsw_gpu_frame.h)
+                uint64_t* s = g_lsw_pb_stat[k];
+                printf("[RECPROF]   block kind %d: token %llu, compare equal %llu, compare differ %llu, no candidate %llu, KB compared %llu, skipped %llu\n", k,
+                       (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)s[3], (unsigned long long)(s[4] >> 10), (unsigned long long)s[5]);
+                for (int j = 0; j < 6; ++j) s[j] = 0;
+            }
             fflush(stdout); rp_consts = rp_tail = 0; for (auto& x : rp_hit) x = 0; rp_vsf_bytes = rp_vsf_big = 0;
         }
     }

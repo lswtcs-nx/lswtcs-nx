@@ -33,6 +33,7 @@ extern "C" int lsw_switch_image_from_xex(uint8_t* image, size_t capacity, uint32
 
 extern void _xstart(PPCContext& ctx, uint8_t* base);
 extern "C" void lswtcs_gil_enter();   // kernel_stubs.cpp — main thread joins the GIL
+extern "C" void lsw_flush_ab_set(int on);   // kernel_stubs.cpp (log140): LSWTCS_FPCRFIXED, A/B letter !
 extern "C" void lswtcs_cmdlog_install(uint8_t* base); // kernel_stubs.cpp — LSWTCS_CMDLOG veneer tracer
 extern "C" void lswtcs_fntrace_install(uint8_t* base); // kernel_stubs.cpp — LSWTCS_FNTRACE generic fn tracer
 extern "C" bool lsw_install_switch_menus(uint8_t* base);
@@ -1736,6 +1737,7 @@ int main() {
     // Initialize fpscr.csr from the host MXCSR so disableFlushMode/enableFlushMode
     // don't zero out exception-mask bits (which would unmask all SSE FP exceptions).
     ctx.fpscr.csr = ctx.fpscr.getcsr();
+    lsw_flush_ab_set(0);   // log140: the FZ toggles as generated unless LSWTCS_FPCRFIXED=1 (the A/B letter ! sets it per state)
     printf("[INIT] Stack: 0x%08X\n", ctx.r1.u32);
 
     // Initialize D3D12 rendering window before entering the game loop.

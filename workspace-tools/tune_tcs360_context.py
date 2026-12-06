@@ -21,6 +21,19 @@
    only with the heap bypass on (lsw_guest_layout.h, "small-alloc pool"), so main.cpp refuses to start such a build with
    LSWTCS_HEAPBYPASS on. With the bypass off (env.txt), an access there faults today, so no running guest code reaches it.
 
+3. --vec-rev (log92): see VREV_HELPER below.
+
+4. --flush-mask (log140): the flush-to-zero toggles read a run-time mask, so one switch can leave FZ off and skip every
+   `msr fpcr` they would issue. Technique and pass copied from the LEGO LOTR port (lotr360-nx, tools/passes/flush_mask.py,
+   its build 229; console gameplay 21 there: main-thread CPU -4.0 to -4.6 %). XenonRecomp brackets VMX float ops with
+   enableFlushMode() (the 360's VMX flushes denormals) and FPU ops with disableFlushMode() (its FPU does not); each change
+   writes FPCR, which serialises the core. TCS's generated code has 566 conditional and 640 unconditional enables, 38,516
+   conditional and 598 unconditional disables; run 93's console profile had 2.4 % of the main thread's samples right after
+   an `msr fpcr`. The rewritten toggles read `lsw_flush_mask` (kernel_stubs.cpp): FZ|FZ16 = as generated (the default),
+   0 = FZ stays off and no toggle writes FPCR (the A/B letter '!'). With 0, VMX float ops keep denormals where the 360
+   flushes them. disableFlushModeUnconditional becomes conditional: csr mirrors FPCR in each thread, so with the default
+   mask it writes exactly when the generated form did. Needs the full GameCode rebuild (the header changes).
+
 Like workspace-tools/fill_tcs360_movie_ops.py, this edits the generated output in place; tools/generated_output.py check
 reports ppc_context.h as changed while it is applied. The original text is kept in a comment so --revert can restore it.
 Usage: python workspace-tools/tune_tcs360_context.py [--output-dir DIR] [--check | --revert]
@@ -154,6 +167,81 @@ def vec_rev(a):
     print(f"vector reversal: {'restored' if a.revert else 'constant shuffle'} at {total} sites")
 
 
+FLUSH_ANCHOR = "struct PPCFPSCRRegister\n"
+FLUSH_HDR = """// tune_tcs360_context.py --flush-mask (log140, from lotr360-nx tools/passes/flush_mask.py): the FZ toggles read
+// lsw_flush_mask (kernel_stubs.cpp): FZ|FZ16 = as generated, 0 = FZ stays off and no toggle writes FPCR. Hidden: one module,
+// so the generated code loads it PC-relative instead of through the GOT.
+#if defined(__GNUC__)
+extern "C" __attribute__((visibility("hidden"))) uint32_t lsw_flush_mask;
+#else
+extern "C" uint32_t lsw_flush_mask;
+#endif
+"""
+FLUSH_EDITS = [
+    ("""    inline void enableFlushModeUnconditional() noexcept
+    {
+        csr |= FlushMask;
+        setcsr(csr);
+    }
+""", """    inline void enableFlushModeUnconditional() noexcept
+    {
+        // --flush-mask; generated: csr |= FlushMask; setcsr(csr);
+        const uint32_t m = lsw_flush_mask;
+        if (m) { csr |= m; setcsr(csr); }
+    }
+"""),
+    ("""    inline void disableFlushModeUnconditional() noexcept
+    {
+        csr &= ~FlushMask;
+        setcsr(csr);
+    }
+""", """    inline void disableFlushModeUnconditional() noexcept
+    {
+        // --flush-mask; generated: csr &= ~FlushMask; setcsr(csr);
+        if ((csr & FlushMask) != 0) { csr &= ~FlushMask; setcsr(csr); }
+    }
+"""),
+    ("""    inline void enableFlushMode() noexcept
+    {
+        if ((csr & FlushMask) != FlushMask) [[unlikely]]
+        {
+            csr |= FlushMask;
+            setcsr(csr);
+        }
+    }
+""", """    inline void enableFlushMode() noexcept
+    {
+        // --flush-mask; generated: FlushMask in place of m
+        const uint32_t m = lsw_flush_mask;
+        if ((csr & m) != m) [[unlikely]]
+        {
+            csr |= m;
+            setcsr(csr);
+        }
+    }
+"""),
+]
+
+
+def flush_mask(a, text):
+    has = FLUSH_HDR in text
+    if a.check: print(f"FZ toggles: {'read lsw_flush_mask' if has else 'as generated'}"); return None
+    if a.revert:
+        if not has: return None
+        text = text.replace(FLUSH_HDR, "", 1)
+        for old, new in FLUSH_EDITS:
+            if text.count(new) != 1: sys.exit("ppc_context.h: a rewritten flush-mode method is missing:\n" + new)
+            text = text.replace(new, old, 1)
+        return text
+    if has: return None
+    if text.count(FLUSH_ANCHOR) != 1: sys.exit("ppc_context.h: struct PPCFPSCRRegister not found once")
+    text = text.replace(FLUSH_ANCHOR, FLUSH_HDR + FLUSH_ANCHOR, 1)
+    for old, new in FLUSH_EDITS:
+        if text.count(old) != 1: sys.exit("ppc_context.h: a flush-mode method is not in the generated form:\n" + old)
+        text = text.replace(old, new, 1)
+    return text
+
+
 def fold_fast(a, text):
     n_old, n_new = text.count(HOST_OLD), text.count(HOST_NEW)
     if n_old + n_new != 1:
@@ -168,6 +256,7 @@ def main():
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--fold-fast", action="store_true", help="item 2 instead of item 1")
     ap.add_argument("--vec-rev", action="store_true", help="item 3: vector byte reversal by a constant shuffle (all .cpp)")
+    ap.add_argument("--flush-mask", action="store_true", help="item 4: FZ toggles read lsw_flush_mask (kernel_stubs.cpp)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--check", action="store_true", help="report whether the change is applied; change nothing")
     g.add_argument("--revert", action="store_true", help="put the generator's form back")
@@ -179,6 +268,14 @@ def main():
     raw = path.read_bytes()
     crlf = b"\r\n" in raw
     text = raw.decode("utf-8").replace("\r\n", "\n")
+    if a.flush_mask:
+        out = flush_mask(a, text)
+        if out is not None:
+            path.write_bytes((out.replace("\n", "\r\n") if crlf else out).encode("utf-8"))
+            print(f"{path}: FZ toggles {'as generated' if a.revert else 'read lsw_flush_mask'}")
+        elif not a.check:
+            print(f"{path}: FZ toggles already {'as generated' if a.revert else 'read lsw_flush_mask'}")
+        return
     if a.fold_fast:
         out = fold_fast(a, text)
         if out is not None:

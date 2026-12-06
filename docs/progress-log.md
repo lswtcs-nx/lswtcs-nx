@@ -5465,3 +5465,85 @@ show `y` where the GPU has slack.
 
 **Build `0.0.99-log139`:** log138 with `y` in the built-in player settings. NRO `86e4f6b4…`, ELF kept privately; staged
 with the normal `env.txt` (one state). No dedicated test needed.
+
+## log140: three cuts from the LEGO LOTR port (A/B states `!`, `a`, `s`)
+
+Gabriel asked (6 December, through the LOTR session) to bring over the techniques the LOTR port (`lotr360-nx`, which copied this
+runtime) measured on its console, and anything else with a gain here. The LOTR repository was only read; each piece copied says
+where it came from. LOTR's console results: build 229/230 `!` main-thread CPU -4.0 to -4.6 % (its gameplay 21); build 231 record
+fill and constant path together sched 1 ~-10 % and sched 7 ~-6 % CPU, frames/s +3.0 % (its gameplay 23). Here they are A/B letters
+again, to be measured on this console before any joins the base.
+
+**Where they would act here (run 129, handheld, heavy frames, `hwprof`):**
+- Main thread: 1.84 % of its samples at an `msr fpcr` or the instruction after (0.53 + 1.31 %; 35,052 such instructions in the
+  log138 ELF). LOTR had 3.74 % before its -4 %.
+- Ring walker (sched 11, about 12 ms of CPU a heavy replay, on the frame's path through the ~4.7 ms `VdSwap` wait): `memset` 3.9 %
+  of its samples, 3.1 % from `gpu_record_draw_impl` (the record's zero fill); `pack_floats` 3.2 %; `memcmp` 3.4 %.
+
+**`!` (`workspace-tools/tune_tcs360_context.py --flush-mask`, from LOTR's `tools/passes/flush_mask.py`):**
+- The generated code brackets VMX float ops with `enableFlushMode()` and FPU ops with `disableFlushMode()`; each change writes FPCR
+  (serialising). Here: 566 conditional and 640 unconditional enables, 38,516 conditional and 598 unconditional disables.
+- The toggles now read `lsw_flush_mask` (`kernel_stubs.cpp`, hidden visibility, so one PC-relative load): `FlushMask` by default
+  (the toggles as generated), 0 with `!`: FZ stays off and no toggle writes FPCR. VMX float ops then keep denormals where the 360
+  flushes them. The unconditional disable became conditional (csr mirrors FPCR, so with the default mask it writes exactly when
+  the old form did). `LSWTCS_FPCRFIXED=1`: 0 in every state; `=0`: as generated in every state.
+- Applied to both `output` (the runtime includes it by path) and `output_nv`; `--check` reports it, `--revert` restores the
+  generated text (revert then apply checked byte-identical). The header changed, so all 633 game units were rebuilt.
+
+**`a` (from LOTR build 231):** `LswGpuDrawRec` gets a defaulted constructor (still trivial: `r{}` and `emplace_back()` zero
+everything as before) and a `LswNoInit` tag constructor; under `a` the record site zeroes all but the four texture tables and two
+sampler tables (1,408 of the 1,776 B). Every reader reads them only below `ps/vs_tex_count` and `ps/vs_smp_count`, which lie in the
+zeroed head (static_asserts): `gpu_xedraw.inc`, the frame capture, `gl_backend.cpp` (`ps_tex_fetch[0]` only with a texture), and
+state T's check `tskip_content_differs`, which compared the whole tables and now compares them only below the counts.
+`LSWTCS_RECZERO=1`: the whole record in every state. The capture file's bytes past the counts are no longer zero (not read).
+
+**`s` (from LOTR build 231):**
+- `pack_floats` (`gl_bridge.cc`) copies runs of consecutive used registers with one `memcpy` each. `LSWTCS_PACKRUNS=0`: one
+  register at a time; `LSWTCS_PACKCHECK=1` computes both and prints `[PACKCHECK]`.
+- `put_block` (`lsw_gpu_frame.h`) skips the compare when the block's token is new, for the kinds where such compares almost never
+  match on this game (below). `LSWTCS_PBSKIP=0`: every compare.
+- `LSWTCS_PREPPROF=1`'s `[RECPROF]` now prints per kind: token matches, compares equal and different, no candidate, KB compared,
+  skipped.
+
+**This game's counters** (emulator, Gungan quick route, the four states; compares after a new token, in the states without `s`):
+
+| Kind | Compares | Equal | Decision |
+| --- | --- | --- | --- |
+| VS floats | 1,209,949 | 1.1 % | skipped |
+| fetch | 488,554 | 1.0 % | skipped |
+| derived fetch | 480,164 | 20.5 % | kept (LOTR skips it) |
+| sys | 165,020 | 47.5 % | kept |
+| PS floats | 1,259,444 | 95.2 % | kept |
+| bool/loop | 3,734 | 0.6 % | kept (rare) |
+
+With `s` the VS-float and fetch compares fell to 78k and 35k (KB compared 390k to 22k and 366k to 26k).
+
+**Not changed, but found:** the render thread's waits. In run 129 25.8 % of its heavy-frame samples wait in
+`_mesa_glthread_finish`; the emulator's `LSWTCS_GLSYNCLOG=1` names the calls: `glFenceSync` twice a replay (`arena_fence` after
+the replay, and the swap's GPU-queue fence), 13-20 ms a replay there. That is LOTR's glGet lesson in another call. But `[CHAIN]`
+in run 129 has the render thread idle when the frame is posted in 60 of 60 heavy frames, so in handheld the replay is not on the
+frame's path and moving these waits would not change frames/s (as LOTR's clear-quad fix: -14 ms of replay, no frames/s). The
+existing `LSWTCS_GLPIPE=1` (fences, upload and swap on the glthread worker; October: little gain while GPU-bound, a frame of
+input latency) is the candidate for a docked check.
+
+**Also copied:** `tools/threadcpu_fit.py` (LOTR's, default `--min-ms` 8 here): per-letter effects on one thread's `[THREADCPU]`
+with a time trend and a 90 % interval.
+
+**Emulator (Ryubing, `emu_test.py`, Gungan quick route, the four states):** same game as the baseline (796 frames between state
+changes), no crash, `[PACKCHECK]` 2,000,000 packs compared with 0 different, `[FPCRFIXED]` switching with the states. Guest calls
+per replay are +5 % against the baseline, as in a run of the log139 build the same night (+5.0 / +8.1 %), so that is the baseline,
+not this change. The emulator's timings say nothing about the console.
+
+**Compile jobs (Gabriel's request of 20 November):** the full rebuild (633 game units) took 21 minutes with `--parallel 3`, and
+free memory fell to 270 MB at its lowest (of 15 GB). That is below the 1.5 GB margin, so the rule stays at two jobs; four were not
+tried.
+
+**Build `0.0.99-log140`** (`build-nvpgo`, PGO use; the generated header changed, so every game unit was rebuilt and the
+functions that changed lost their counts). NRO `c80b6b1d…`, ELF kept privately. `validate_tcs360_switch.py` passed. A second
+emulator run of the final build (four states, no diagnostics): same game, no crash. Staged with `env.txt` from
+`profiles/hardware-ab.env` (four states, 6 s each: base, `!a`, `!s`, `as`, so each letter is on in two of them).
+
+**Console test:** one session from the 4-core forwarder, the Gungan route (hub, A, B, C, hub), 5-8 minutes in `Gungan_B`/`C`.
+Docked if possible; handheld also tells (thread CPU). Read: `[THREADCPU]` of the main thread and the walker with
+`threadcpu_fit.py --factors '!,a,s'`, `[CHAIN]`, frames/s by letter, `[AUDIO]`. Each letter joins the default only if its
+90 % interval does not cross 0.

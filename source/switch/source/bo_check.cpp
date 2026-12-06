@@ -20,6 +20,7 @@ int __real_nouveau_bo_wait(nouveau_bo*, uint32_t, nouveau_client*);
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 using namespace lsw_bo_check;
@@ -366,6 +367,121 @@ extern "C" void lsw_bo_pool_frame(int light) {
     lsw_glthread_call(refill_job, nullptr);
 }
 
+// log142: GPU submit probe (LSWTCS_GPUPROBE=1) over the first 60 s after the first submit. The title menu's slow submits (100-600 ms,
+// GPU load near 0) come in handheld sessions only (none in the 3 docked sessions archived, some in 42 of 43 handheld ones) and vary
+// twentyfold between launches (run 131). Two questions. Was the GPU still behind on earlier work when a slow submit began? (The
+// channel's syncpoint, read just before each submit, against the previous submit's fence.) And while a submit is slow, does the GPU
+// service still answer a call that only reads a syncpoint, and one that needs the GPU itself (its timer)? A thread on core 0 makes
+// both calls every 10 ms. A fast syncpoint read with a slow timer read points at the GPU (power, engine); both slow at the service.
+namespace gpuprobe {
+constexpr uint64_t kWindowNs = 60000000000ull;
+constexpr uint32_t kMaxSamples = 6400, kMaxSlow = 64;
+constexpr uint64_t kSlowNs = 100000000;
+struct Sample { uint64_t t; uint32_t sync_us, timer_us; };
+struct Slow { uint64_t t0, t1; int32_t behind; uint32_t read_us, id; };
+Sample g_samples[kMaxSamples];
+std::atomic<uint32_t> g_nsamples{0};
+Slow g_slow[kMaxSlow];
+std::atomic<uint32_t> g_nslow{0};
+std::atomic<uint32_t> g_id{0};
+std::atomic<uint64_t> g_start{0};
+std::atomic<uint64_t> g_subs{0}, g_behind{0}, g_read_ns{0}, g_read_max{0};
+std::atomic<bool> g_done{false};
+std::once_flag g_once;
+Thread g_thread;
+inline uint64_t now() { return armTicksToNs(armGetSystemTick()); }
+bool on() {
+    static const bool v = [] { const char* e = getenv("LSWTCS_GPUPROBE"); return e && e[0] == '1'; }();
+    return v;
+}
+uint32_t pct(std::vector<uint32_t>& v, double p) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, size_t(p * double(v.size() - 1) + 0.5))];
+}
+void report() {
+    const uint32_t ns = std::min(g_nsamples.load(std::memory_order_acquire), kMaxSamples);
+    const uint32_t nk = std::min(g_nslow.load(std::memory_order_acquire), kMaxSlow);
+    const uint64_t start = g_start.load();
+    std::vector<uint32_t> sync_out, timer_out;
+    for (uint32_t i = 0; i < ns; ++i) {
+        const Sample& s = g_samples[i];
+        const uint64_t e = s.t + (uint64_t(s.sync_us) + s.timer_us) * 1000;
+        bool inside = false;
+        for (uint32_t k = 0; k < nk && !inside; ++k) inside = s.t < g_slow[k].t1 && e > g_slow[k].t0;
+        if (!inside) { sync_out.push_back(s.sync_us); timer_out.push_back(s.timer_us); }
+    }
+    const uint64_t subs = g_subs.load();
+    const size_t outside = sync_out.size();
+    const uint32_t s50 = pct(sync_out, 0.5), s99 = pct(sync_out, 0.99), smax = pct(sync_out, 1.0);
+    const uint32_t t50 = pct(timer_out, 0.5), t99 = pct(timer_out, 0.99), tmax = pct(timer_out, 1.0);
+    std::printf("[GPUPROBE] first %.0f s: %llu submits, %llu of them began with the GPU behind on earlier work; syncpoint read before each "
+                "%.3f ms average, longest %.1f ms | probe pairs %u, %zu outside slow submits: syncpoint read us p50 %u p99 %u max %u, "
+                "GPU timer us p50 %u p99 %u max %u | slow submits (100 ms+, read included) %u\n",
+                kWindowNs / 1e9, (unsigned long long)subs, (unsigned long long)g_behind.load(),
+                subs ? g_read_ns.load() / 1e6 / double(subs) : 0.0, g_read_max.load() / 1e6, ns, outside, s50, s99, smax, t50, t99, tmax, nk);
+    for (uint32_t k = 0; k < nk; ++k) {
+        const Slow& w = g_slow[k];
+        uint32_t n = 0, sync_fast = 0, timer_fast = 0, sync_max = 0, timer_max = 0;
+        for (uint32_t i = 0; i < ns; ++i) {
+            const Sample& s = g_samples[i];
+            if (s.t < w.t0 || s.t >= w.t1) continue;
+            ++n;
+            if (s.sync_us < 5000) ++sync_fast;
+            if (s.timer_us < 5000) ++timer_fast;
+            sync_max = std::max(sync_max, s.sync_us);
+            timer_max = std::max(timer_max, s.timer_us);
+        }
+        std::printf("[GPUPROBE] slow submit at %.2f s: %.0f ms (syncpoint %u read %.2f ms before it: GPU %d behind) | probe pairs begun "
+                    "inside %u: syncpoint read under 5 ms %u (longest %.1f ms), GPU timer under 5 ms %u (longest %.1f ms)\n",
+                    (w.t0 - start) / 1e9, (w.t1 - w.t0) / 1e6, w.id, w.read_us / 1000.0, w.behind, n, sync_fast, sync_max / 1000.0,
+                    timer_fast, timer_max / 1000.0);
+    }
+    std::fflush(stdout);
+}
+void thread_main(void*) {
+    const uint64_t end = g_start.load() + kWindowNs;
+    uint32_t fails = 0;
+    while (now() < end && fails <= 50) {
+        const uint32_t id = g_id.load(std::memory_order_relaxed);
+        uint32_t v = 0;
+        u64 ts = 0;
+        const uint64_t t0 = now();
+        const Result r1 = nvioctlNvhostCtrl_SyncptRead(nvFenceGetFd(), id, &v);
+        const uint64_t t1 = now();
+        const Result r2 = nvGpuGetTimestamp(&ts);
+        const uint64_t t2 = now();
+        if ((R_FAILED(r1) || R_FAILED(r2)) && fails++ == 0) {
+            std::printf("[GPUPROBE] a probe call failed: syncpoint read 0x%X, GPU timer 0x%X\n", r1, r2);
+            std::fflush(stdout);
+        }
+        const uint32_t i = g_nsamples.load(std::memory_order_relaxed);
+        if (i < kMaxSamples) {
+            g_samples[i] = {t0, uint32_t((t1 - t0) / 1000), uint32_t((t2 - t1) / 1000)};
+            g_nsamples.store(i + 1, std::memory_order_release);
+        }
+        svcSleepThread(10000000);
+    }
+    g_done.store(true);
+    report();
+}
+// True while the probe runs; the first call starts it.
+bool active(uint32_t id) {
+    if (!on() || g_done.load(std::memory_order_relaxed)) return false;
+    if (id) g_id.store(id, std::memory_order_relaxed);
+    std::call_once(g_once, [] {
+        g_start.store(now());
+        // Core 0, above the guest threads: two short calls every 10 ms.
+        const Result rc = threadCreate(&g_thread, thread_main, nullptr, nullptr, 0x8000, 0x2B, 0);
+        const Result rs = R_SUCCEEDED(rc) ? threadStart(&g_thread) : rc;
+        std::printf("[GPUPROBE] probe thread on core 0 for %.0f s (rc 0x%X / 0x%X)\n", kWindowNs / 1e9, rc, rs);
+        std::fflush(stdout);
+        if (R_FAILED(rs)) g_done.store(true);
+    });
+    return !g_done.load(std::memory_order_relaxed) && now() < g_start.load() + kWindowNs;
+}
+}  // namespace gpuprobe
+
 // log81: GPU submits. Runs 82-83: freezes of 1.9 and 3.6 s with Mesa's GL thread blocked in nvGpuChannelKickoff (88 % of its samples)
 // and the GPU load reading 0 %. Counts every submit and its time; one of 100 ms or more prints [GPUSUBMIT] with the channel's
 // error notification and error info, which say whether the GPU faulted (a fault would point at a buffer freed too early).
@@ -373,9 +489,31 @@ uint64_t g_kick_n = 0, g_kick_ns = 0, g_kick_slow = 0, g_kick_max = 0;   // GL t
 extern "C" Result __real_nvGpuChannelKickoff(NvGpuChannel* c);
 extern "C" Result __wrap_nvGpuChannelKickoff(NvGpuChannel* c) {
     const uint32_t entries = c ? c->num_entries : 0;
+    // log142 probe: how far the GPU is behind the previous submit's fence, read just before this one.
+    const bool probe = c && entries && c->fence.id != 0 && c->fence.id != UINT32_MAX && gpuprobe::active(c->fence.id);
+    uint64_t p0 = 0, read_ns = 0;
+    int32_t behind = 0;
+    if (probe) {
+        p0 = armTicksToNs(armGetSystemTick());
+        uint32_t v = 0;
+        if (R_SUCCEEDED(nvioctlNvhostCtrl_SyncptRead(nvFenceGetFd(), c->fence.id, &v))) behind = int32_t(c->fence.value - v);
+        read_ns = armTicksToNs(armGetSystemTick()) - p0;
+    }
+    const uint32_t probe_id = probe ? c->fence.id : 0;
     const uint64_t t0 = armTicksToNs(armGetSystemTick());
     const Result rc = __real_nvGpuChannelKickoff(c);
     const uint64_t ns = armTicksToNs(armGetSystemTick()) - t0;
+    if (probe) {
+        using namespace gpuprobe;
+        g_subs.fetch_add(1, std::memory_order_relaxed);
+        if (behind > 0) g_behind.fetch_add(1, std::memory_order_relaxed);
+        g_read_ns.fetch_add(read_ns, std::memory_order_relaxed);
+        if (read_ns > g_read_max.load(std::memory_order_relaxed)) g_read_max.store(read_ns, std::memory_order_relaxed);
+        if (read_ns + ns >= kSlowNs) {
+            const uint32_t k = g_nslow.fetch_add(1, std::memory_order_relaxed);
+            if (k < kMaxSlow) g_slow[k] = {p0, t0 + ns, behind, uint32_t(read_ns / 1000), probe_id};
+        }
+    }
     ++g_kick_n;
     g_kick_ns += ns;
     if (ns >= 16000000) ++g_kick_slow;

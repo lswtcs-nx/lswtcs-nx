@@ -5623,3 +5623,68 @@ service to congest, so it cannot show the stalls.
 and about 10 s in the hub, closed by HOME. Launch 1 reads the files and writes the pack; then the ways alternate. Read with
 `tools/boot_ab.py`. The pack stays in the default only if the menu's time lost is lower with an interval that does not
 cross 0.
+
+## Run 131: log141's boot A/B (five launches, handheld, 6 December 2026)
+
+Five launches in a row (`run131-log141`), handheld (GPU 460.8, memory 1331.2 MHz), each to the title menu, then the saved game to
+the hub, closed by HOME (frames.log 42-67 s each). `LSWTCS_BOOTAB=1`: launches 1, 3 and 5 were to read the files, 2 and 4 the pack.
+
+**The pack was never written.** Every launch says "a pack follows after the hold" and none says "saved-program pack written", so
+launches 2 and 4 found no pack and read the files too. The write ran on the background file thread (`bg_files`, core 3 at 0x3A).
+From the hold's end plus 5 s (about 38 s into each launch), `[CORE3]` gave that thread 2-17 % of the core per 10 s. Launch 4's
+last 30 s add up to about 4 s of its CPU, and the zlib level 6 compress was still not done. The emulator's 2.0 s did not carry
+over: core 3 is the system's core, and our low-priority threads there get what it leaves. `compile_1`, on that core too, built
+0-74 programs per launch against 498-1477 for worker 0.
+
+**But the five launches answer what log141 assumed** (`tools/boot_ab.py`; submit time = `[HEAPGL]` by replay 600):
+
+| Launch | Reader | Programs known by replay 300 / 600 | Submits by replay 600 | Menu time lost (first 25 s) | Gaps >100 ms | First boot load |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 27.5 s | 461 / 941 | 4347 ms | 5815 ms | 31 | 18.7 MB/s |
+| 2 | 24.6 s | 874 / 1400 | 11169 ms | 10340 ms | 61 | 16.5 MB/s |
+| 3 | 30.6 s | 367 / 681 | 517 ms | 2395 ms | 10 | 17.0 MB/s |
+| 4 | 28.8 s | 378 / 727 | 1307 ms | 2642 ms | 16 | 17.1 MB/s |
+| 5 | 30.4 s | 390 / 687 | 492 ms | 2050 ms | 8 | 17.7 MB/s |
+
+- The reader read the same 1962 files (about 80 MB) in every launch, and the card ran at the same rate in the boot loads, yet the
+  slow submits varied twentyfold. Launches 3-5 read for the full 25-30 s with almost none. The reads are not enough to cause them.
+- The reader ran fastest in the launches that stalled most (874 programs by replay 300 in launch 2, 367-390 in 3-5). It shares core
+  2 with Mesa's GL thread (above it), which is idle while blocked in a submit. So the reads look like they follow the stalls, not
+  cause them. The runs whose reader finished soonest (128-129) had the most stall for the same reason, and log141's hold rests on
+  that wrong reading.
+- In launch 2 the gaps came steadily through the first 11 s (100-400 ms every few frames, in the 27-draw title screens). The frames'
+  own game, swap and replay times were normal, and one slow submit came every 13-15 submits.
+- Archived runs (`[HEAPGL]` by replay 600): the 3 docked sessions (runs 102, 104, 112) had 90-96 ms of submit time and no slow
+  submit. Handheld sessions had slow submits in 42 of 43 (0.4-15.6 s), at both 307.2 and 460.8 MHz, with and without core 3. Two
+  launches of one build in a row: run 116 13.8 s then 0.55 s, run 119 4.1 then 10.8 s, run 120 1.0 then 3.5 s.
+- So the title menu's stall is a handheld-mode effect that varies a lot between launches. What the submit waits for is not known.
+  The GPU load reads near 0 while it lasts.
+
+**Decision:** the pack does not reach the stall, and it was not measured, so it leaves the default (`LSWTCS_GLPROGPACK=1` turns it
+on). The 25 s hold stays: with the files the reader takes longer than the hold, so it changes nothing measured, and it guards
+against compiling in the menu if the reader ever gets faster. `LSWTCS_BOOTAB` leaves `hardware-ab.env`.
+
+## log142: the pack off by default; a GPU submit probe
+
+- **Saved-program pack** off by default. Its compress is now zlib level 1 (`Z_BEST_SPEED`), for a later test of the reader's time.
+- **GPU submit probe** (`LSWTCS_GPUPROBE=1`, in `hardware-ab.env`; `bo_check.cpp`), over the first 60 s after the first submit:
+  - Before each submit, the GL thread reads the channel's syncpoint and compares it with the previous submit's fence: the GPU was
+    "behind" when it still had earlier work to finish.
+  - A thread on core 0 (0x2B) makes two calls every 10 ms: a syncpoint read (host1x, through the GPU service) and the GPU timer
+    (`nvGpuGetTimestamp`, which needs the GPU itself).
+  - At 60 s, `[GPUPROBE]` prints the totals and one line per slow submit (100 ms or more): when, how long, how far behind, and how
+    many probe calls during it answered in under 5 ms.
+  - How to read it: GPU behind at the start points at work the GPU had not finished. Syncpoint reads answering while the timer
+    does not points at the GPU itself (a power state, the engine). Neither answering points at the service or the system.
+- **`tools/boot_ab.py`:** a mode column (`[CLOCK]` op=) and `--by mode` (handheld against docked), plus the probe's counts per
+  launch.
+
+**Emulator (`emu_test.py`, quick route, `LSWTCS_GPUPROBE=1`):** same game as the baseline, no crash; the files were read ("packs
+off"). The probe ran its 60 s: 3641 submits, 995 begun with the GPU behind, syncpoint read p50 37 us, GPU timer p50 10 us, no slow
+submit (the emulator has none to show).
+
+**Build `0.0.99-log142`** (`build-nvpgo`, PGO use; `gl_backend.cpp` and `bo_check.cpp` changed). NRO `4c8a9049…`, ELF kept privately.
+`validate_tcs360_switch.py` passed. Staged with `env.txt` from `profiles/hardware-ab.env`.
+
+**Console test:** six launches in one sitting, alternating handheld and docked (handheld first), each to the title menu for about
+40 s and closed by HOME. Read with `tools/boot_ab.py --by mode` and the `[GPUPROBE]` lines.

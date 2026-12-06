@@ -64,7 +64,7 @@ PC, so there is little to gain. The menus stay at the normal rate, since with th
 its attract movie, which hangs in the emulator. The run is already headless (`--no-gui`).
 
 **A player's first session (`--cold`):** `emu_run.py --cold-caches` sets the port's shader caches on the emulated card
-aside for the run (`glprogs2`: saved programs, their `pack.bin` since log141, and translations; `mesacache`: Mesa's) and puts
+aside for the run (`glprogs2`: saved programs, their `pack.bin` when `LSWTCS_GLPROGPACK=1`, and translations; `mesacache`: Mesa's) and puts
 them back after it.
 Cold baselines are kept apart (`quick-cold-<name>.json`). The report adds a stutter line: play frames over 100 ms, time
 frames were held for programs, translations by kind and the render thread's wait for them.

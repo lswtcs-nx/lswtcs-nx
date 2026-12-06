@@ -583,7 +583,8 @@ std::string pack_stage(const PackData& d, int32_t i) {
     if (i < 0) return std::string();
     return d.blob.substr(d.stages[size_t(i)].off, d.stages[size_t(i)].len);
 }
-// Background file thread: compress and write; pack.tmp, then it replaces pack.bin.
+// Background file thread: compress and write; pack.tmp, then it replaces pack.bin. Level 1 (log142): in run 131 level 6 had taken
+// over 4 s of that thread's CPU on core 3 and was still not done when each launch was closed.
 void pack_write(const PackBuild& b) {
     const uint64_t t0 = gp_now();
     std::string blob;
@@ -594,7 +595,7 @@ void pack_write(const PackBuild& b) {
     for (size_t i = 0; i < b.stages.size(); ++i) { st[i] = {uint32_t(blob.size()), uint32_t(b.stages[i].size())}; blob += b.stages[i]; }
     uLongf zlen = compressBound(blob.size());
     std::vector<Bytef> z(zlen);
-    if (blob.size() > (256u << 20) || compress2(z.data(), &zlen, reinterpret_cast<const Bytef*>(blob.data()), blob.size(), 6) != Z_OK) {
+    if (blob.size() > (256u << 20) || compress2(z.data(), &zlen, reinterpret_cast<const Bytef*>(blob.data()), blob.size(), Z_BEST_SPEED) != Z_OK) {
         printf("[GLPROG] saved-program pack not written: compress failed\n");
         fflush(stdout);
         return;
@@ -633,8 +634,11 @@ bool bootab_files() {
     }
     return g_bootab_files == 1;
 }
+// log142: off by default (LSWTCS_GLPROGPACK=1 turns it on). Run 131 (five launches to the title menu) never wrote a pack, and the
+// menu's slow GPU submits did not follow the saved-program reads: 4.3 and 11.2 s of them in launches 1-2, 0.5-1.3 s in launches 3-5,
+// with the same 1962 files read in 25-30 s every time. The pack is not shown better, so it stays out of the default.
 bool prog_pack_on() {
-    static const bool on = env_on("LSWTCS_GLPROGPACK", true);
+    static const bool on = env_on("LSWTCS_GLPROGPACK", false);
     return on;
 }
 // log141: saved programs nobody has asked for are not compiled until LSWTCS_GLPROGHOLD seconds (default 25) after the reader

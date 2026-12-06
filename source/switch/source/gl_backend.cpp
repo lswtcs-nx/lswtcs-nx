@@ -40,6 +40,7 @@
 #include "lsw_spirv_glsl.h"
 #include <dirent.h>
 #include <sys/stat.h>
+#include <zlib.h>
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
@@ -374,6 +375,7 @@ constexpr uint32_t kSrcMagic = 0x5357534Cu;                        // "LSWS" sou
 struct ProgSources { std::string vs, ps, gs; };   // ps/gs empty = none
 enum ProgState : uint8_t { kProgQueued, kProgReady, kProgFailed };
 struct ProgEntry { ProgState state = kProgQueued; GLuint prog = 0; bool requested = false; };
+std::atomic<bool> g_prog_reader_done{false};
 std::mutex g_prog_mtx;
 std::condition_variable g_prog_cv;
 std::unordered_map<uint64_t, ProgEntry> g_prog_entries;            // by content key
@@ -502,6 +504,152 @@ bool program_list_read(const char* path, ProgSources& s) {
     return ok;
 }
 
+// log141: the saved programs in one file, glprogs2/pack.bin. Run 130 (handheld): the reader opened 1774 .glsl3 files (about 80 MB)
+// over 27 s of the boot and title menu, and in those seconds the render thread's GPU submits (nvGpuChannelKickoff) took 100-600 ms
+// 26 times (6.2 s in all) with the GPU nearly idle (gpu_load 0-21 %): the menu's hitches. The game's first hub load read the card
+// at 7.7 MB/s against 31.7 MB/s for the same load at the end, with nothing else reading. The programs share their stages (the
+// emulator's 1091 files hold 674 distinct stages, 14.1 MB, 2.0 MB under zlib), so one file of stages kept once, compressed, is
+// read with one open instead. Loose .glsl3 files stay (new programs are still saved there); a launch that finds loose files the
+// pack lacks queues them as before and writes a new pack later, in the background, once the boot hold is over (below).
+// LSWTCS_GLPROGPACK=0: files only, no pack. LSWTCS_BOOTAB=1: launches alternate (pack, files) by a counter in bootab.bin.
+// Layout: PackHdr, nprogs PackProg, nstages PackStage, then zsize bytes of zlib holding the stage texts back to back (usize).
+constexpr uint32_t kPackMagic = 0x4B57534Cu;   // "LSWK"
+constexpr uint32_t kPackVersion = 1;
+struct PackHdr { uint32_t magic, version, nprogs, nstages, usize, zsize; uint64_t check; };
+struct PackProg { uint64_t key; int32_t st[3]; uint32_t pad; };   // key = the .glsl3 file's name; st = stage index, -1 = none
+struct PackStage { uint32_t off, len; };
+static_assert(sizeof(PackHdr) == 32 && sizeof(PackProg) == 24 && sizeof(PackStage) == 8, "pack layout");
+struct PackData { std::vector<PackProg> progs; std::vector<PackStage> stages; std::string blob; size_t file_bytes = 0; uint64_t inflate_ns = 0; };
+struct PackBuild {   // a pack to write: stages kept once
+    std::vector<PackProg> progs;
+    std::vector<std::string> stages;
+    std::unordered_map<uint64_t, int32_t> index;   // stage text hash -> index
+    int32_t add_stage(const std::string& s) {
+        if (s.empty()) return -1;
+        const uint64_t h = XXH3_64bits(s.data(), s.size());
+        auto it = index.find(h);
+        if (it != index.end() && stages[size_t(it->second)] == s) return it->second;
+        stages.push_back(s);
+        const int32_t i = int32_t(stages.size() - 1);
+        if (it == index.end()) index.emplace(h, i);
+        return i;
+    }
+    void add(uint64_t key, const ProgSources& s) {
+        PackProg p{key, {add_stage(s.vs), add_stage(s.ps), add_stage(s.gs)}, 0};
+        progs.push_back(p);
+    }
+};
+uint64_t pack_check(const PackHdr& h, const PackProg* progs, const PackStage* stages, const char* blob) {
+    uint64_t c = XXH3_64bits(progs, sizeof(PackProg) * h.nprogs);
+    c = XXH3_64bits_withSeed(stages, sizeof(PackStage) * h.nstages, c);
+    return XXH3_64bits_withSeed(blob, h.usize, c);
+}
+bool pack_read(PackData& out) {
+    FILE* f = fopen(LSW_PROGLIST_DIR "/pack.bin", "rb");
+    if (!f) return false;
+    std::vector<char> file;
+    bool ok = fseek(f, 0, SEEK_END) == 0;
+    const long n = ok ? ftell(f) : -1;
+    ok = ok && n >= long(sizeof(PackHdr)) && n < (64l << 20) && fseek(f, 0, SEEK_SET) == 0;
+    if (ok) { file.resize(size_t(n)); ok = fread(file.data(), 1, file.size(), f) == file.size(); }   // one read
+    fclose(f);
+    if (!ok) return false;
+    PackHdr h;
+    memcpy(&h, file.data(), sizeof h);
+    const size_t tables = sizeof(PackProg) * size_t(h.nprogs) + sizeof(PackStage) * size_t(h.nstages);
+    if (h.magic != kPackMagic || h.version != kPackVersion || h.nprogs > 65536 || h.nstages > 65536 || h.usize > (256u << 20) ||
+        sizeof h + tables + size_t(h.zsize) != file.size())
+        return false;
+    out.progs.resize(h.nprogs);
+    out.stages.resize(h.nstages);
+    memcpy(out.progs.data(), file.data() + sizeof h, sizeof(PackProg) * h.nprogs);
+    memcpy(out.stages.data(), file.data() + sizeof h + sizeof(PackProg) * h.nprogs, sizeof(PackStage) * h.nstages);
+    const uint64_t t0 = gp_now();
+    out.blob.resize(h.usize);
+    uLongf len = h.usize;
+    if (uncompress(reinterpret_cast<Bytef*>(&out.blob[0]), &len, reinterpret_cast<const Bytef*>(file.data() + sizeof h + tables), h.zsize) != Z_OK ||
+        len != h.usize)
+        return false;
+    out.inflate_ns = gp_now() - t0;
+    if (pack_check(h, out.progs.data(), out.stages.data(), out.blob.data()) != h.check) return false;
+    for (const PackStage& s : out.stages) if (uint64_t(s.off) + s.len > h.usize) return false;
+    for (const PackProg& p : out.progs)
+        for (int32_t i : p.st) if (i < -1 || i >= int32_t(h.nstages)) return false;
+    if (out.progs.empty() || out.progs[0].st[0] < 0) return false;
+    out.file_bytes = file.size();
+    return true;
+}
+std::string pack_stage(const PackData& d, int32_t i) {
+    if (i < 0) return std::string();
+    return d.blob.substr(d.stages[size_t(i)].off, d.stages[size_t(i)].len);
+}
+// Background file thread: compress and write; pack.tmp, then it replaces pack.bin.
+void pack_write(const PackBuild& b) {
+    const uint64_t t0 = gp_now();
+    std::string blob;
+    std::vector<PackStage> st(b.stages.size());
+    size_t total = 0;
+    for (const std::string& s : b.stages) total += s.size();
+    blob.reserve(total);
+    for (size_t i = 0; i < b.stages.size(); ++i) { st[i] = {uint32_t(blob.size()), uint32_t(b.stages[i].size())}; blob += b.stages[i]; }
+    uLongf zlen = compressBound(blob.size());
+    std::vector<Bytef> z(zlen);
+    if (blob.size() > (256u << 20) || compress2(z.data(), &zlen, reinterpret_cast<const Bytef*>(blob.data()), blob.size(), 6) != Z_OK) {
+        printf("[GLPROG] saved-program pack not written: compress failed\n");
+        fflush(stdout);
+        return;
+    }
+    PackHdr h{kPackMagic, kPackVersion, uint32_t(b.progs.size()), uint32_t(st.size()), uint32_t(blob.size()), uint32_t(zlen), 0};
+    h.check = pack_check(h, b.progs.data(), st.data(), blob.data());
+    const char* tmp = LSW_PROGLIST_DIR "/pack.tmp";
+    const char* path = LSW_PROGLIST_DIR "/pack.bin";
+    FILE* f = fopen(tmp, "wb");
+    bool ok = f != nullptr;
+    if (f) {
+        ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(b.progs.data(), sizeof(PackProg), b.progs.size(), f) == b.progs.size() &&
+             fwrite(st.data(), sizeof(PackStage), st.size(), f) == st.size() && fwrite(z.data(), 1, zlen, f) == zlen;
+        ok = fclose(f) == 0 && ok;
+    }
+    if (ok) { remove(path); ok = rename(tmp, path) == 0; }
+    if (!ok) remove(tmp);
+    printf("[GLPROG] saved-program pack %s: %zu programs, %zu stages, %llu KB (stages %llu KB), %llu ms\n", ok ? "written" : "NOT written",
+           b.progs.size(), st.size(), (unsigned long long)((sizeof h + sizeof(PackProg) * b.progs.size() + sizeof(PackStage) * st.size() + zlen) >> 10),
+           (unsigned long long)(blob.size() >> 10), (unsigned long long)((gp_now() - t0) / 1000000));
+    fflush(stdout);
+}
+// LSWTCS_BOOTAB=1: this launch reads the files (true) or the pack (false), alternating by a counter kept in bootab.bin.
+int g_bootab_files = -1;   // -1 = no boot A/B
+bool bootab_files() {
+    static const bool on = env_on("LSWTCS_BOOTAB", false);
+    if (!on) return false;
+    if (g_bootab_files < 0) {
+        uint32_t n = 0;
+        if (FILE* f = fopen("bootab.bin", "rb")) { if (fread(&n, sizeof n, 1, f) != 1) n = 0; fclose(f); }
+        ++n;
+        if (FILE* f = fopen("bootab.bin", "wb")) { fwrite(&n, sizeof n, 1, f); fclose(f); }
+        g_bootab_files = int(n & 1u);
+        printf("[BOOTAB] launch %u: saved programs read from %s\n", n, g_bootab_files ? "their files (as before log141)" : "the pack");
+        fflush(stdout);
+    }
+    return g_bootab_files == 1;
+}
+bool prog_pack_on() {
+    static const bool on = env_on("LSWTCS_GLPROGPACK", true);
+    return on;
+}
+// log141: saved programs nobody has asked for are not compiled until LSWTCS_GLPROGHOLD seconds (default 25) after the reader
+// starts, nor before it is done. Before, the reader's 21-27 s were the hold; read from the pack it is done in about a second, and
+// runs 128-129, whose reader finished soonest and whose workers built many saved programs in the title menu, had 15.5 s of slow
+// submits by replay 600 against 6.2 s in runs 127 and 130. Programs the game asks for are built at once, as before.
+std::atomic<uint64_t> g_prog_bg_after{0};   // gp_now() time
+uint64_t prog_hold_ns() {
+    static const uint64_t ns = [] { const char* e = getenv("LSWTCS_GLPROGHOLD"); return uint64_t(e ? atoi(e) : 25) * 1000000000ull; }();
+    return ns;
+}
+bool prog_bg_ok() {
+    return g_prog_reader_done.load(std::memory_order_acquire) && gp_now() >= g_prog_bg_after.load(std::memory_order_relaxed);
+}
+
 // Use order (log70): glprogs2/order.bin holds the keys of the programs a session asked for, in the order of the first request; the
 // next boot queues those first, the rest after in directory order. Run 69: with the boot 13 s shorter, the hub came up while about
 // 150 of the 950 saved programs still waited in directory order; the render thread built 23 of them during the arrival with the audio
@@ -564,7 +712,6 @@ char g_level_label[128] = "";         // render thread: its name
 uint32_t g_level_seq_cur = 0;         // render thread: lsw_level_seq() last seen
 uint32_t g_level_unsaved = 0;         // render thread: notes since the last save
 uint32_t g_level_moved = 0;           // render thread: saved programs moved ahead, session
-std::atomic<bool> g_prog_reader_done{false};
 bool prog_level_on() {
     static const bool on = env_on("LSWTCS_GLPROGLEVEL", true);
     return on;
@@ -926,6 +1073,7 @@ void compile_worker_main(int index) {
             if (core3_bg) {   // own condition variable, as the helper: a notify_one for a requested job must reach worker 0
                 bool picked = false;
                 while (!picked) {
+                    if (!prog_bg_ok()) { g_prog_cv1.wait_for(lk, std::chrono::milliseconds(50)); continue; }   // log141: boot hold
                     // From the back: the front holds what the game asks for next (last session's order, the level's programs
                     // moved ahead), and a program in build here when the game asks for it would make the frame wait on core 3.
                     for (auto q = g_prog_queue.rbegin(); q != g_prog_queue.rend(); ++q) {
@@ -944,12 +1092,14 @@ void compile_worker_main(int index) {
             } else {
                 // log79: while the saved-program reader runs (0x2D, as this worker), only programs the game asked for (they are at the
                 // front), so the reader gets this core whenever the SD card answers. Run 79: sharing it, the reader took 131 s.
-                g_prog_cv.wait(lk, [] {
+                // log141: and until the boot hold is over (prog_bg_ok), so the wait wakes every 250 ms to see it end.
+                auto ready = [] {
                     if (g_prog_queue.empty()) return false;
-                    if (g_prog_reader_done.load(std::memory_order_acquire)) return true;
+                    if (prog_bg_ok()) return true;
                     auto it = g_prog_entries.find(g_prog_queue.front().first);
                     return it == g_prog_entries.end() || it->second.requested || it->second.state != kProgQueued;
-                });
+                };
+                while (!ready()) g_prog_cv.wait_for(lk, std::chrono::milliseconds(250));
             }
             if (!core3_bg) {
                 job = std::move(g_prog_queue.front());
@@ -1090,26 +1240,83 @@ void program_cache_init() {
         const uint64_t t0 = gp_now();
         uint32_t queued = 0, ordered = 0;
         std::unordered_set<std::string> done;   // file names already read through the order
-        auto queue_file = [&](const char* n) {
-            char path[64];
-            snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%s", n);
-            ProgSources s;
-            if (!program_list_read(path, s)) { remove(path); return false; }
+        // log141: the pack (one file) unless this launch reads the files (LSWTCS_GLPROGPACK=0, or BOOTAB's files launch).
+        const bool use_pack = prog_pack_on() && !bootab_files();
+        PackData pk;
+        const bool pack_ok = use_pack && pack_read(pk);
+        struct stat pst;
+        const bool pack_exists = stat(LSW_PROGLIST_DIR "/pack.bin", &pst) == 0;
+        // A new pack: none yet (or a bad one) where packs are on, or loose files the pack lacks (found below).
+        std::shared_ptr<PackBuild> build;
+        if (prog_pack_on() && (use_pack ? !pack_ok : !pack_exists)) build = std::make_shared<PackBuild>();
+        uint32_t from_pack = 0, loose_read = 0;
+        auto queue_sources = [&](ProgSources s) {
             s.vs = lsw_glsl_fold_fetch(s.vs);   // saved before fetch folding: what the game will now ask for
             s.ps = lsw_glsl_fold_fetch(s.ps);
             const uint64_t ckey = program_cache_key(s);   // driver changed -> different key: still compiled
             {
                 std::lock_guard<std::mutex> lk(g_prog_mtx);
-                if (g_prog_entries.count(ckey)) return true;
+                if (g_prog_entries.count(ckey)) return;
                 g_prog_entries[ckey] = ProgEntry{};
                 g_prog_queue.emplace_back(ckey, std::move(s));
                 ++queued;
                 g_prog_boot_queued = queued;
             }
             g_prog_cv.notify_one();
+        };
+        auto queue_file = [&](const char* n) {
+            char path[64];
+            snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%s", n);
+            ProgSources s;
+            if (!program_list_read(path, s)) { remove(path); return false; }
+            ++loose_read;
+            if (build) build->add(strtoull(n, nullptr, 16), s);
+            queue_sources(std::move(s));
             return true;
         };
-        for (uint64_t k : g_prog_prev_order) {   // a file is named by the key it was asked for with
+        if (pack_ok) {
+            // Loose files the pack lacks: names only, one directory listing.
+            std::unordered_map<uint64_t, uint32_t> in_pack;
+            in_pack.reserve(pk.progs.size());
+            for (uint32_t i = 0; i < pk.progs.size(); ++i) in_pack.emplace(pk.progs[i].key, i);
+            std::vector<std::string> loose;
+            if (DIR* d = opendir(LSW_PROGLIST_DIR)) {
+                while (dirent* de = readdir(d)) {
+                    const char* n = de->d_name;
+                    if (strlen(n) != 22 || strcmp(n + 16, ".glsl3") != 0) continue;
+                    if (!in_pack.count(strtoull(n, nullptr, 16))) loose.emplace_back(n);
+                }
+                closedir(d);
+            }
+            if (!loose.empty() && prog_pack_on()) {   // the next pack holds this one's programs and the loose ones
+                build = std::make_shared<PackBuild>();
+                for (const PackProg& p : pk.progs) {
+                    ProgSources s{pack_stage(pk, p.st[0]), pack_stage(pk, p.st[1]), pack_stage(pk, p.st[2])};
+                    build->add(p.key, s);
+                }
+            }
+            std::unordered_set<std::string> loose_set(loose.begin(), loose.end());
+            std::vector<char> taken(pk.progs.size(), 0);
+            auto queue_packed = [&](uint32_t i) {
+                taken[i] = 1;
+                ++from_pack;
+                const PackProg& p = pk.progs[i];
+                queue_sources(ProgSources{pack_stage(pk, p.st[0]), pack_stage(pk, p.st[1]), pack_stage(pk, p.st[2])});
+            };
+            for (uint64_t k : g_prog_prev_order) {   // the last session's order first, as from the files
+                const uint32_t before = queued;
+                if (auto it = in_pack.find(k); it != in_pack.end()) {
+                    if (!taken[it->second]) queue_packed(it->second);
+                } else {
+                    char n[32];
+                    snprintf(n, sizeof n, "%016llX.glsl3", (unsigned long long)k);
+                    if (loose_set.count(n) && !done.count(n)) { done.insert(n); queue_file(n); }
+                }
+                ordered += queued - before;
+            }
+            for (uint32_t i = 0; i < pk.progs.size(); ++i) if (!taken[i]) queue_packed(i);
+            for (const std::string& n : loose) if (!done.count(n)) { done.insert(n); queue_file(n.c_str()); }
+        } else for (uint64_t k : g_prog_prev_order) {   // a file is named by the key it was asked for with
             char n[32];
             snprintf(n, sizeof n, "%016llX.glsl3", (unsigned long long)k);
             if (done.count(n)) continue;
@@ -1120,7 +1327,7 @@ void program_cache_init() {
             queue_file(n);
             ordered += queued - before;
         }
-        if (DIR* d = opendir(LSW_PROGLIST_DIR)) {
+        if (DIR* d = pack_ok ? nullptr : opendir(LSW_PROGLIST_DIR)) {
             while (dirent* de = readdir(d)) {
                 const char* n = de->d_name;
                 if (strlen(n) != 22 || strcmp(n + 16, ".glsl3") != 0 || done.count(n)) continue;
@@ -1130,12 +1337,35 @@ void program_cache_init() {
         }
         printf("[GLPROG] %u saved programs queued for background compile in %llu ms, %u of them first in the last session's order (%zu keys)\n",
                queued, (unsigned long long)((gp_now() - t0) / 1000000), ordered, g_prog_prev_order.size());
+        if (pack_ok)
+            printf("[GLPROG] read from the pack: %u programs (%zu stages, %zu KB read, %llu ms to inflate %zu KB), %u loose files read%s\n",
+                   from_pack, pk.stages.size(), pk.file_bytes >> 10, (unsigned long long)(pk.inflate_ns / 1000000), pk.blob.size() >> 10,
+                   loose_read, build ? "; a new pack follows after the hold" : "");
+        else
+            printf("[GLPROG] read from %u files (%s)%s\n", loose_read,
+                   !prog_pack_on() ? "packs off" : use_pack ? (pack_exists ? "the pack was bad" : "no pack yet") : "this launch reads the files",
+                   build ? "; a pack follows after the hold" : "");
         fflush(stdout);
         {
             std::lock_guard<std::mutex> lk(g_prog_mtx);
             g_prog_reader_done.store(true, std::memory_order_release);
         }
         g_prog_cv.notify_all();
+        g_prog_cv1.notify_all();
+        if (build && !build->progs.empty()) {
+            // Written once the hold is over (with 5 s more), on the background file thread: not while the boot reads the card.
+            pk = PackData();
+            std::thread([build] {
+                const uint64_t at = g_prog_bg_after.load(std::memory_order_relaxed) + 5000000000ull;
+                while (gp_now() < at) svcSleepThread(250000000);
+                size_t bytes = 0;
+                for (const std::string& s : build->stages) bytes += s.size();
+                if (!lsw_bg_submit_other(bytes, [build] { pack_write(*build); })) {
+                    printf("[GLPROG] saved-program pack not written: background queue full\n");
+                    fflush(stdout);
+                }
+            }).detach();
+        }
     };
     for (int i = 0; i < g_num_workers; ++i) std::thread(compile_worker_main, i).detach();
     // log114 (LSWTCS_GLXLATEASYNC=1): SPIRV-Cross for new shaders on core 2, at compile worker 0's priority, so neither takes
@@ -1151,6 +1381,7 @@ void program_cache_init() {
             lsw_xlate_async_worker();
         }).detach();
     const bool list = g_num_workers > 0 && prog_list_on();
+    if (list) g_prog_bg_after.store(gp_now() + prog_hold_ns(), std::memory_order_relaxed);   // log141: boot hold
     if (list && env_on("LSWTCS_GLPROGBG", true)) {
         std::thread([read_list] {
             // log71: core 2 beside worker 0, below the audio threads there. On core 0 at 0x3B (log67-70) it competed with the guest

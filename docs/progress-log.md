@@ -5547,3 +5547,79 @@ emulator run of the final build (four states, no diagnostics): same game, no cra
 Docked if possible; handheld also tells (thread CPU). Read: `[THREADCPU]` of the main thread and the walker with
 `threadcpu_fit.py --factors '!,a,s'`, `[CHAIN]`, frames/s by letter, `[AUDIO]`. Each letter joins the default only if its
 90 % interval does not cross 0.
+
+## Run 130: log140 on the console (handheld, 6 December 2026)
+
+One session (`run130-log140`), handheld (GPU 460.8, memory 1331.2 MHz), 4-core forwarder. Route: the title menu, the hub,
+`Gungan_A`, `Gungan_B` (216 s, most of it standing at about 645 draws), the hub. No crash. Four states every 6 s: base, `!a`,
+`!s`, `as`. Only 60 s of heavy play (11 visits), so the FPS intervals are wide.
+
+**Per letter** (`threadcpu_fit.py --factors '!,a,s'`, guest calls as covariate; `ab_factorial.py`; `hwprof` by A/B tag):
+
+| | Main thread CPU per replay | Walker CPU per replay | FPS 1300+ draws | Direct, `hwprof` |
+| --- | --- | --- | --- | --- |
+| `!` | -1.3 % (-5.5 to +3.0) | -2.4 % (-9.0 to +4.7) | +6.2 % (-4.2 to +24.7) | main thread at `msr fpcr` 1.85 -> 0.07 % of its samples |
+| `a` | +1.5 % (-2.8 to +6.0) | **-9.3 % (-15.4 to -2.7)** | **+12.6 % (+1.6 to +30.8)** | walker `memset` from the record 2.0 -> 0.24 % |
+| `s` | +1.6 % (-2.8 to +6.1) | -3.2 % (-9.8 to +3.9) | +1.3 % (-7.9 to +14.4) | walker `memcmp` -0.8, `pack_floats` -0.4, `memcpy` +0.6 % |
+
+- Walker and main-thread windows from `--min-ms 4` (41 each). Load-matched speed over all frames of 300+ draws: `a` +3.0 %
+  (+0.1 to +6.8), `!` +1.6 % (-1.1 to +5.4), `s` +0.7 % (-2.3 to +4.7). Audio 99-100 % in every state.
+- In this half fraction `a` is aliased with the `!`x`s` interaction; the direct samples point at `a` itself.
+- `!` removes what it should (the FPCR writes) and costs nothing measured, but its 1.8 % of the main thread is below what the
+  per-replay CPU can resolve here (about ±4 %). LOTR measured -4.0 to -4.6 % for the same change with 3.7 % of samples there.
+- `s` saves less here than in LOTR (`pack_floats` was 1.3 % of the walker, LOTR 7.8 %), and its run copies call `memcpy`.
+
+**Decision:** `a` joins the base (shown by the walker's CPU, FPS and load-matched speed). `!` joins too: the samples at the
+instruction it removes fall from 1.85 to 0.07 % of the main thread's (an interval far from 0), nothing got slower, and the
+emulator's game is unchanged. Its gain in time per replay is not shown. `s` stays a letter and is out of the base.
+
+**The title menu's hitches** (the tester asked about them):
+- In the first ~20 s after the boot the menu (27-94 draws) lost 7.4 s to frames held 100-611 ms (frames.log, the first 25 s of
+  replays: 32 gaps over 100 ms).
+- The render thread was waiting in GPU submits: 26 `[GPUSUBMIT]` of 116-599 ms, 6.2 s of submit time by replay 600, then almost
+  none for the rest of the session (14.3 s in all). `[CLOCK]` read `gpu_load` 0-21 %. The render thread's samples in the first
+  minute: 18 % in `nvioctlChannel_KickoffPb`, 23 % waiting for a swap buffer (`nwindowDequeueBuffer`).
+- Runs 127-129, the same measure: menu time lost 6.8, 13.6 and 13.3 s; submit time by replay 600: 6.2, 15.6 and 15.5 s.
+- Meanwhile the saved-program reader read 1774 `.glsl3` files (about 80 MB) for 27.6 s, and the compile workers read and wrote
+  Mesa's shader cache (one small file per entry).
+- The first hub load read the card at 7.7 MB/s; the hub load at the end, with nothing else reading, 31.7 MB/s.
+- The runs whose reader ended soonest (128, 129: 21-22 s) also compiled the most saved programs in the menu (96 stages cached
+  by replay 600, against 34) and had twice the stall. Later in the session, the workers built about 1500 programs (with
+  Mesa's cache) with almost no slow submits, so compiles alone do not stall them; the stalls come with heavy card traffic.
+- So far the evidence is circumstantial: the port's card traffic during the boot coincides with the stalls, and the system
+  services that handle both the card and the GPU submits are not visible to the profiler. The test below measures it directly.
+
+## log141: `!` and `a` in the base; the saved programs from one file
+
+- **Base state** `MAPXSHNLUBIkhwregdqny!a` in `player.env` (built-in settings), `emulator.env` and `hardware-ab.env`.
+- **Saved-program pack** (`gl_backend.cpp`):
+  - `glprogs2/pack.bin` holds every saved program once, with each distinct stage stored once and the stages as one zlib stream.
+    The emulator's 1091 files (46 MB) became 674 stages, a 1.8 MB file.
+  - The reader opens that one file (one read), inflates it, and queues the programs in the last session's order as before.
+    Loose `.glsl3` files stay where they are, and new programs are still saved there. One directory listing finds the ones the
+    pack lacks; they are read as before, and a new pack follows.
+  - A launch with no pack (or a bad one) reads the files and writes the pack. It is written on the background file thread, after
+    the hold below plus 5 s: `pack.tmp`, then it replaces `pack.bin`.
+  - `LSWTCS_GLPROGPACK=0`: files only, as before.
+- **Boot hold:** saved programs nobody has asked for are not compiled until 25 s after the reader starts
+  (`LSWTCS_GLPROGHOLD`, seconds), nor before it is done. Before, the reader's 21-27 s were the hold; read from the pack it ends at
+  once, and runs 128-129 show what compiling in the menu does. Programs the game asks for are built at once, as before. Worker 1
+  on core 3 follows the same rule.
+- **Boot A/B** (`LSWTCS_BOOTAB=1`, in `hardware-ab.env`): `bootab.bin` on the card counts the launches; odd launches read the
+  files, even ones the pack. `[BOOTAB]` names the way; `[GLPROG]` says how the programs were read and when a pack was written.
+- **`tools/boot_ab.py`:** one row per launch and the two ways compared with a 90 % Welch interval. Measures: the menu's time lost
+  to gaps over the first 25 s of replays, gaps over 100 and 250 ms, submit time by replays 300 and 600, the first load's card
+  rate and span, and the reader's time. A launch that wrote the pack is listed and left out.
+
+**Emulator (`emu_test.py`, quick route, two runs):** the first had no pack: it read 1091 files in 21.6 s and wrote the pack
+(1091 programs, 674 stages, 1802 KB, 2.0 s on the background thread). The second read the pack: the same 1091 programs queued
+in 0.58 s (0.29 s of it inflating 13.8 MB). Same game as the baseline both times, no crash. The emulator has no card or GPU
+service to congest, so it cannot show the stalls.
+
+**Build `0.0.99-log141`** (`build-nvpgo`, PGO use; `gl_backend.cpp` changed). NRO `82e1a632…`, ELF kept privately.
+`validate_tcs360_switch.py` passed. Staged with `env.txt` from `profiles/hardware-ab.env` (one state, `LSWTCS_BOOTAB=1`).
+
+**Console test:** seven launches in a row, each to the title menu (about 40 s from the start, no input), then the saved game
+and about 10 s in the hub, closed by HOME. Launch 1 reads the files and writes the pack; then the ways alternate. Read with
+`tools/boot_ab.py`. The pack stays in the default only if the menu's time lost is lower with an interval that does not
+cross 0.

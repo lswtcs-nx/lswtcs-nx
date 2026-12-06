@@ -5733,3 +5733,25 @@ GPU memory operations kept, no clock change, no slow submit.
 
 **Console test:** as for log142: six launches alternating handheld and docked, each to the title menu for about 40 s, closed by
 HOME (five handheld if no dock is at hand). Read with `tools/boot_ab.py --by mode` and the `[GPUPROBE]` lines.
+
+## Run 133: log143's probe with clocks and GPU memory work (three launches, handheld, 6 December 2026)
+
+Three launches (`run133-log143`), all handheld (GPU 460.8, memory 1331.2 MHz); no docked launch again. Each went to the title menu
+and on into the hub; frames.log 42-49 s. Submits by replay 600: 316, 1844 and 74 ms; menu time lost 2200, 4061 and 1942 ms. The
+probe printed 1, 14 and 0 slow submits (118-437 ms); launch 2 had two bursts, 2.4-6.2 s and 17.0-20.3 s.
+
+**In all 15:**
+- As in run 132: the syncpoint read answered in under 1.2 ms, and the GPU timer call waited nearly the whole stall. The GPU was 0-2
+  increments behind at the start.
+- The clocks were the same before and after: GPU 461, memory 1331 MHz, and no clock change was printed in any launch. One limit:
+  the probe thread reads the clocks after its timer call, which itself waits out the stall, so a change that came and went inside
+  one stall would not be seen.
+- None of our own slow GPU memory work overlapped a stall. The operations counted beside them are 4 MB CPU mappings that take
+  0.0 ms (the per-frame buffers, kept for their size). Buffer creations nearby took 1.6-5.0 ms and ended 6-36 ms before the stall
+  began, and no free was slow.
+- The neighbouring log lines show the guest idle, waiting for the frame (`[GSPIKE]` rtwait 266-289 ms), and no file traffic.
+
+**So far:** the GPU is unavailable to this process for 100-600 ms at a time, in the first ~20 s of some handheld launches. No clock
+change and none of our GPU memory work coincides with it, and the GPU service keeps answering. What holds the GPU is outside what
+these probes see: power management, or another user of the GPU. The 3 docked sessions archived (older builds) have no such stall.
+A docked launch of these builds has not been made.

@@ -11,7 +11,8 @@ Each launch folder holds the stdout.log and frames.log of one launch. Per launch
   - GPU submit time by replay 300 and 600 ([HEAPGL] "GPU submits ... ms"), the stall the title menu has in handheld sessions;
   - the first load that ends in a named level ([LOADEP]): the card's rate and its file-call span;
   - with LSWTCS_GPUPROBE=1 (log142), from [GPUPROBE]: slow submits in the first 60 s, how many began with the GPU behind on
-    earlier work, and in how many the GPU service answered a syncpoint read (host1x) and a GPU timer read while it lasted.
+    earlier work, and in how many the GPU service answered a syncpoint read (host1x) and a GPU timer read while it lasted;
+    from log143, how many our own GPU memory work (create, free, map) overlapped and how many saw a clock change.
 --by way (default) compares the pack with the files (LSWTCS_BOOTAB=1 launches); --by mode compares handheld with docked.
 Each measure's mean by group and the difference with a 90 % Welch interval; a difference counts only when its interval does not
 cross 0. A launch that wrote a new pack ([GLPROG] "saved-program pack written") is listed but left out of a --by way comparison:
@@ -80,7 +81,11 @@ def read_launch(d, seconds):
             m = re.search(r'GPU (-?\d+) behind\) \| probe pairs begun inside (\d+): syncpoint read under 5 ms (\d+) .*GPU timer under 5 ms (\d+)',
                           line)
             if m:
-                slow.append(tuple(int(x) for x in m.groups()))
+                ops = re.search(r'overlapping: create (\d+), free (\d+), map (\d+)', line)
+                clk = re.search(r'clocks before gpu (\d+) emc (\d+) MHz, during gpu (\d+)-(\d+) emc (\d+)-(\d+)', line)
+                busy = int(bool(ops and sum(int(x) for x in ops.groups())))
+                moved = int(bool(clk and len({clk.group(1), clk.group(3), clk.group(4)}) + len({clk.group(2), clk.group(5), clk.group(6)}) > 2))
+                slow.append(tuple(int(x) for x in m.groups()) + (busy, moved))
         elif '[GPUPROBE] first' in line:
             m = re.search(r'slow submits \(100 ms\+, read included\) (\d+)', line)
             if m:
@@ -94,6 +99,8 @@ def read_launch(d, seconds):
         r['probe_sync_ok'] = sum(1 for s in probed if s[2] > 0)
         r['probe_timer_ok'] = sum(1 for s in probed if s[3] > 0)
         r['probe_probed'] = len(probed)
+        r['probe_ops'] = sum(s[4] for s in slow if len(s) > 4)
+        r['probe_clock'] = sum(s[5] for s in slow if len(s) > 5)
     ts = []
     fl = d / 'frames.log'
     if fl.exists():
@@ -141,10 +148,11 @@ def main():
     probed = [r for r in rows if r['probe_slow'] is not None]
     if probed:
         print('\nGPU submit probe (first 60 s): slow submits; begun with the GPU behind; probed while slow; of those, the syncpoint read '
-              'answered under 5 ms / the GPU timer answered under 5 ms')
+              'answered under 5 ms / the GPU timer answered under 5 ms; overlapped by our GPU memory work (log143); with a clock change (log143)')
         for r in probed:
             print(f"  {r['dir'][:22]:22s} {r['mode'][:8]:8s} slow {r['probe_slow']:3d}  behind {r['probe_behind']:3d}  probed "
-                  f"{r['probe_probed']:3d}  syncpoint ok {r['probe_sync_ok']:3d}  GPU timer ok {r['probe_timer_ok']:3d}")
+                  f"{r['probe_probed']:3d}  syncpoint ok {r['probe_sync_ok']:3d}  GPU timer ok {r['probe_timer_ok']:3d}  "
+                  f"with our GPU memory work {r['probe_ops']:3d}  with a clock change {r['probe_clock']:3d}")
     print()
     if a.by == 'way':
         ga, gb, la, lb = 'pack', 'files', 'pack', 'files'

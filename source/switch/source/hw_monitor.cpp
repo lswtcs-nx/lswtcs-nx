@@ -143,6 +143,12 @@ extern "C" void lsw_gpu_boost_set(bool on) {
     printf("[GPUCLK] state v %s: handheld configuration 0x%08X (original 0x%08X) rc=0x%X\n", on ? "on" : "off", want, original, rc);
 }
 
+// log143: the GPU (1) or memory (2) clock in MHz for the GPU submit probe (bo_check.cpp); -1 until the monitor has opened clkrst.
+extern "C" double lsw_hw_clock_mhz(int which) {
+    if (!g_have_clocks || which < 1 || which > 2) return -1;
+    return clock_mhz(g_clocks[which]);
+}
+
 extern "C" void lsw_hw_monitor_start() {
     if (const char* e = getenv("LSWTCS_CLOCKLOG")) g_period_s = atoi(e);
     if (g_period_s <= 0) return;

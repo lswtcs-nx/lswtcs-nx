@@ -374,15 +374,25 @@ extern "C" void lsw_bo_pool_frame(int light) {
 // service still answer a call that only reads a syncpoint, and one that needs the GPU itself (its timer)? A thread on core 0 makes
 // both calls every 10 ms. A fast syncpoint read with a slow timer read points at the GPU (power, engine); both slow at the service.
 namespace gpuprobe {
+// log143: each slow submit is printed once it is over (a launch closed before 60 s keeps what it had), with the GPU and memory
+// clocks the probe thread read around it (clkrst, every 10 ms, beside the two calls) and this process's own slow GPU memory work
+// that overlapped it: buffer creation, the last reference (the buffer's unmapping and freeing) and CPU mappings, each kept when it
+// took 1 ms or more or was 4 MB or bigger. Run 132: in 9 of 9 slow submits the syncpoint read answered at once while the GPU timer
+// call waited the whole stall, with the GPU 0-2 increments behind and the game at 60 frames a second just before: the GPU itself was
+// unavailable. A clock change or our own map/unmap work holding the GPU are the two candidates these lines tell apart.
 constexpr uint64_t kWindowNs = 60000000000ull;
-constexpr uint32_t kMaxSamples = 6400, kMaxSlow = 64;
+constexpr uint32_t kMaxSamples = 6400, kMaxSlow = 64, kMaxOps = 4096;
 constexpr uint64_t kSlowNs = 100000000;
-struct Sample { uint64_t t; uint32_t sync_us, timer_us; };
+struct Sample { uint64_t t; uint32_t sync_us, timer_us; uint16_t gpu_mhz, emc_mhz; };
 struct Slow { uint64_t t0, t1; int32_t behind; uint32_t read_us, id; };
+struct Op { std::atomic<uint64_t> t0{0}; uint32_t dur_us, size_kb; uint8_t kind, core; };
+const char* const kOpName[] = {"create", "free", "map"};
 Sample g_samples[kMaxSamples];
 std::atomic<uint32_t> g_nsamples{0};
 Slow g_slow[kMaxSlow];
 std::atomic<uint32_t> g_nslow{0};
+Op g_ops[kMaxOps];
+std::atomic<uint32_t> g_nops{0};
 std::atomic<uint32_t> g_id{0};
 std::atomic<uint64_t> g_start{0};
 std::atomic<uint64_t> g_subs{0}, g_behind{0}, g_read_ns{0}, g_read_max{0};
@@ -394,15 +404,78 @@ bool on() {
     static const bool v = [] { const char* e = getenv("LSWTCS_GPUPROBE"); return e && e[0] == '1'; }();
     return v;
 }
+bool running() { return on() && !g_done.load(std::memory_order_relaxed) && g_start.load(std::memory_order_relaxed); }
+// A GPU memory operation of this process: kept when slow or big, inside the window.
+void op(uint8_t kind, uint64_t t0, uint64_t t1, uint64_t bytes) {
+    if (!running()) return;
+    const uint64_t dur = t1 - t0;
+    if (dur < 1000000 && bytes < (4u << 20)) return;
+    const uint32_t i = g_nops.fetch_add(1, std::memory_order_relaxed);
+    if (i >= kMaxOps) return;
+    Op& o = g_ops[i];
+    o.dur_us = uint32_t(std::min<uint64_t>(dur / 1000, UINT32_MAX));
+    o.size_kb = uint32_t(bytes >> 10);
+    o.kind = kind;
+    o.core = uint8_t(svcGetCurrentProcessorNumber());
+    o.t0.store(t0, std::memory_order_release);
+}
 uint32_t pct(std::vector<uint32_t>& v, double p) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
     return v[std::min(v.size() - 1, size_t(p * double(v.size() - 1) + 0.5))];
 }
+void print_slow(const Slow& w, uint32_t ns) {
+    const uint64_t start = g_start.load();
+    uint32_t n = 0, sync_fast = 0, timer_fast = 0, sync_max = 0, timer_max = 0;
+    uint16_t gpu_lo = 0xFFFF, gpu_hi = 0, emc_lo = 0xFFFF, emc_hi = 0, gpu_before = 0, emc_before = 0;
+    for (uint32_t i = 0; i < ns; ++i) {
+        const Sample& s = g_samples[i];
+        if (s.t < w.t0) { gpu_before = s.gpu_mhz; emc_before = s.emc_mhz; continue; }
+        if (s.t > w.t1 + 30000000) break;
+        if (s.gpu_mhz) { gpu_lo = std::min(gpu_lo, s.gpu_mhz); gpu_hi = std::max(gpu_hi, s.gpu_mhz); }
+        if (s.emc_mhz) { emc_lo = std::min(emc_lo, s.emc_mhz); emc_hi = std::max(emc_hi, s.emc_mhz); }
+        if (s.t >= w.t1) continue;
+        ++n;
+        if (s.sync_us < 5000) ++sync_fast;
+        if (s.timer_us < 5000) ++timer_fast;
+        sync_max = std::max(sync_max, s.sync_us);
+        timer_max = std::max(timer_max, s.timer_us);
+    }
+    if (gpu_lo == 0xFFFF) gpu_lo = gpu_hi = gpu_before;
+    if (emc_lo == 0xFFFF) emc_lo = emc_hi = emc_before;
+    // Our GPU memory work that overlapped the stall or ended in the 50 ms before it.
+    const uint32_t no = std::min(g_nops.load(std::memory_order_acquire), kMaxOps);
+    uint32_t count[3] = {0, 0, 0}, straddle = 0;
+    uint64_t kb = 0;
+    int longest = -1;
+    for (uint32_t i = 0; i < no; ++i) {
+        const uint64_t t0 = g_ops[i].t0.load(std::memory_order_acquire);
+        if (!t0) continue;
+        const uint64_t t1 = t0 + uint64_t(g_ops[i].dur_us) * 1000;
+        if (t1 + 50000000 < w.t0 || t0 > w.t1) continue;
+        ++count[g_ops[i].kind];
+        kb += g_ops[i].size_kb;
+        if (t0 <= w.t0 && t1 >= w.t0) ++straddle;
+        if (longest < 0 || g_ops[i].dur_us > g_ops[longest].dur_us) longest = int(i);
+    }
+    char lng[96] = "none";
+    if (longest >= 0) {
+        const Op& o = g_ops[longest];
+        snprintf(lng, sizeof lng, "%s %u KB, %.1f ms on core %u, from %+.0f ms", kOpName[o.kind], o.size_kb, o.dur_us / 1000.0, o.core,
+                 (double(int64_t(o.t0.load() - w.t0))) / 1e6);
+    }
+    std::printf("[GPUPROBE] slow submit at %.2f s: %.0f ms (syncpoint %u read %.2f ms before it: GPU %d behind) | probe pairs begun "
+                "inside %u: syncpoint read under 5 ms %u (longest %.1f ms), GPU timer under 5 ms %u (longest %.1f ms) | clocks before "
+                "gpu %u emc %u MHz, during gpu %u-%u emc %u-%u | our GPU memory work overlapping: create %u, free %u, map %u, %llu KB, "
+                "%u already running at its start; longest: %s\n",
+                (w.t0 - start) / 1e9, (w.t1 - w.t0) / 1e6, w.id, w.read_us / 1000.0, w.behind, n, sync_fast, sync_max / 1000.0,
+                timer_fast, timer_max / 1000.0, gpu_before, emc_before, gpu_lo, gpu_hi, emc_lo, emc_hi, count[0], count[1], count[2],
+                (unsigned long long)kb, straddle, lng);
+    std::fflush(stdout);
+}
 void report() {
     const uint32_t ns = std::min(g_nsamples.load(std::memory_order_acquire), kMaxSamples);
     const uint32_t nk = std::min(g_nslow.load(std::memory_order_acquire), kMaxSlow);
-    const uint64_t start = g_start.load();
     std::vector<uint32_t> sync_out, timer_out;
     for (uint32_t i = 0; i < ns; ++i) {
         const Sample& s = g_samples[i];
@@ -417,31 +490,19 @@ void report() {
     const uint32_t t50 = pct(timer_out, 0.5), t99 = pct(timer_out, 0.99), tmax = pct(timer_out, 1.0);
     std::printf("[GPUPROBE] first %.0f s: %llu submits, %llu of them began with the GPU behind on earlier work; syncpoint read before each "
                 "%.3f ms average, longest %.1f ms | probe pairs %u, %zu outside slow submits: syncpoint read us p50 %u p99 %u max %u, "
-                "GPU timer us p50 %u p99 %u max %u | slow submits (100 ms+, read included) %u\n",
+                "GPU timer us p50 %u p99 %u max %u | slow submits (100 ms+, read included) %u | GPU memory operations kept %u\n",
                 kWindowNs / 1e9, (unsigned long long)subs, (unsigned long long)g_behind.load(),
-                subs ? g_read_ns.load() / 1e6 / double(subs) : 0.0, g_read_max.load() / 1e6, ns, outside, s50, s99, smax, t50, t99, tmax, nk);
-    for (uint32_t k = 0; k < nk; ++k) {
-        const Slow& w = g_slow[k];
-        uint32_t n = 0, sync_fast = 0, timer_fast = 0, sync_max = 0, timer_max = 0;
-        for (uint32_t i = 0; i < ns; ++i) {
-            const Sample& s = g_samples[i];
-            if (s.t < w.t0 || s.t >= w.t1) continue;
-            ++n;
-            if (s.sync_us < 5000) ++sync_fast;
-            if (s.timer_us < 5000) ++timer_fast;
-            sync_max = std::max(sync_max, s.sync_us);
-            timer_max = std::max(timer_max, s.timer_us);
-        }
-        std::printf("[GPUPROBE] slow submit at %.2f s: %.0f ms (syncpoint %u read %.2f ms before it: GPU %d behind) | probe pairs begun "
-                    "inside %u: syncpoint read under 5 ms %u (longest %.1f ms), GPU timer under 5 ms %u (longest %.1f ms)\n",
-                    (w.t0 - start) / 1e9, (w.t1 - w.t0) / 1e6, w.id, w.read_us / 1000.0, w.behind, n, sync_fast, sync_max / 1000.0,
-                    timer_fast, timer_max / 1000.0);
-    }
+                subs ? g_read_ns.load() / 1e6 / double(subs) : 0.0, g_read_max.load() / 1e6, ns, outside, s50, s99, smax, t50, t99, tmax, nk,
+                std::min(g_nops.load(), kMaxOps));
     std::fflush(stdout);
 }
+}  // namespace gpuprobe
+extern "C" double lsw_hw_clock_mhz(int which);   // hw_monitor.cpp: 1 GPU, 2 memory; -1 = not read
+namespace gpuprobe {
 void thread_main(void*) {
     const uint64_t end = g_start.load() + kWindowNs;
-    uint32_t fails = 0;
+    uint32_t fails = 0, printed = 0;
+    uint16_t gpu_prev = 0, emc_prev = 0;
     while (now() < end && fails <= 50) {
         const uint32_t id = g_id.load(std::memory_order_relaxed);
         uint32_t v = 0;
@@ -451,18 +512,34 @@ void thread_main(void*) {
         const uint64_t t1 = now();
         const Result r2 = nvGpuGetTimestamp(&ts);
         const uint64_t t2 = now();
+        const double g = lsw_hw_clock_mhz(1), m = lsw_hw_clock_mhz(2);
+        const uint16_t gpu = g > 0 ? uint16_t(g + 0.5) : 0, emc = m > 0 ? uint16_t(m + 0.5) : 0;
         if ((R_FAILED(r1) || R_FAILED(r2)) && fails++ == 0) {
             std::printf("[GPUPROBE] a probe call failed: syncpoint read 0x%X, GPU timer 0x%X\n", r1, r2);
             std::fflush(stdout);
         }
+        if (gpu_prev && emc_prev && (gpu != gpu_prev || emc != emc_prev)) {
+            std::printf("[GPUPROBE] clock change at %.2f s: gpu %u -> %u, emc %u -> %u MHz\n", (t0 - g_start.load()) / 1e9, gpu_prev, gpu,
+                        emc_prev, emc);
+            std::fflush(stdout);
+        }
+        if (gpu && emc) { gpu_prev = gpu; emc_prev = emc; }
         const uint32_t i = g_nsamples.load(std::memory_order_relaxed);
         if (i < kMaxSamples) {
-            g_samples[i] = {t0, uint32_t((t1 - t0) / 1000), uint32_t((t2 - t1) / 1000)};
+            g_samples[i] = {t0, uint32_t((t1 - t0) / 1000), uint32_t((t2 - t1) / 1000), gpu, emc};
             g_nsamples.store(i + 1, std::memory_order_release);
+        }
+        // Slow submits that have been over for 30 ms: printed now.
+        const uint32_t nk = std::min(g_nslow.load(std::memory_order_acquire), kMaxSlow);
+        while (printed < nk && now() > g_slow[printed].t1 + 30000000) {
+            print_slow(g_slow[printed], std::min(g_nsamples.load(std::memory_order_acquire), kMaxSamples));
+            ++printed;
         }
         svcSleepThread(10000000);
     }
     g_done.store(true);
+    const uint32_t nk = std::min(g_nslow.load(std::memory_order_acquire), kMaxSlow);
+    for (; printed < nk; ++printed) print_slow(g_slow[printed], std::min(g_nsamples.load(std::memory_order_acquire), kMaxSamples));
     report();
 }
 // True while the probe runs; the first call starts it.
@@ -566,7 +643,9 @@ extern "C" int __wrap_nouveau_bo_new(nouveau_device* d, uint32_t flags, uint32_t
         size = (size + 0x1FFFF) & ~uint64_t(0x1FFFF);
         printf("[BOKIND] render target kind 0x%02X, %llu KB, aligned 128 KB\n", unsigned(config->nvc0.memtype), (unsigned long long)(size >> 10));
     }
+    const uint64_t probe_t0 = gpuprobe::running() ? armTicksToNs(armGetSystemTick()) : 0;
     const int rc = __real_nouveau_bo_new(d, flags, align, size, config, out);
+    if (probe_t0) gpuprobe::op(0, probe_t0, armTicksToNs(armGetSystemTick()), size);
     const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if (!rc && out && *out) {
         // A new buffer at an address the pool knew means libdrm freed the old one without passing here: forget it.
@@ -618,13 +697,23 @@ extern "C" void __wrap_nouveau_bo_ref(nouveau_bo* bo, nouveau_bo** out) {
         Access(bo, Op::Reference, caller, reinterpret_cast<uintptr_t>(out));
         if (previous != bo) Access(previous, Op::Reference, caller, reinterpret_cast<uintptr_t>(out));
     }
+    nouveau_bo* const dropped = out ? *out : nullptr;
+    const bool probe_free = dropped && dropped != bo && gpuprobe::running() &&
+                            __atomic_load_n(&reinterpret_cast<BoPriv*>(dropped)->refcnt, __ATOMIC_ACQUIRE) == 1;
+    const uint64_t dropped_size = probe_free ? dropped->size : 0;
+    const uint64_t probe_t0 = probe_free ? armTicksToNs(armGetSystemTick()) : 0;
     __real_nouveau_bo_ref(bo, out);
+    if (probe_free) gpuprobe::op(1, probe_t0, armTicksToNs(armGetSystemTick()), dropped_size);
     if (bo || previous) Observe([&] { g_ledger.Note(reinterpret_cast<uintptr_t>(bo ? bo : previous), Op::ReferenceDone,
                                                   Here(caller, reinterpret_cast<uintptr_t>(out))); });
 }
 extern "C" int __wrap_nouveau_bo_map(nouveau_bo* bo, uint32_t access, nouveau_client* client) {
     Access(bo, Op::Map, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), reinterpret_cast<uintptr_t>(client));
-    return __real_nouveau_bo_map(bo, access, client);
+    if (!gpuprobe::running() || !bo) return __real_nouveau_bo_map(bo, access, client);
+    const uint64_t t0 = armTicksToNs(armGetSystemTick());
+    const int rc = __real_nouveau_bo_map(bo, access, client);
+    gpuprobe::op(2, t0, armTicksToNs(armGetSystemTick()), bo->size);
+    return rc;
 }
 extern "C" int __wrap_nouveau_bo_wait(nouveau_bo* bo, uint32_t access, nouveau_client* client) {
     Access(bo, Op::Wait, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), reinterpret_cast<uintptr_t>(client));

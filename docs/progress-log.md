@@ -5688,3 +5688,48 @@ submit (the emulator has none to show).
 
 **Console test:** six launches in one sitting, alternating handheld and docked (handheld first), each to the title menu for about
 40 s and closed by HOME. Read with `tools/boot_ab.py --by mode` and the `[GPUPROBE]` lines.
+
+## Run 132: log142's GPU submit probe (five launches, handheld, 6 December 2026)
+
+Five launches (`run132-log142`), all handheld (`[CLOCK]` op=handheld, GPU 460.8, memory 1331.2 MHz throughout); the six alternating
+handheld/docked launches asked for were not done. Each went to the title menu and on into the hub; frames.log 39-73 s. The probe
+reports at 60 s, so only launches 2 and 3 (73 and 61 s) printed it.
+
+| Launch | Submits by replay 600 | Menu time lost (first 25 s) | Gaps >100 ms | Probe: slow submits |
+| --- | --- | --- | --- | --- |
+| 1 | 1406 ms | 3299 ms | 17 | (closed before 60 s) |
+| 2 | 1822 ms | 2914 ms | 11 | 6 |
+| 3 | 394 ms | 2144 ms | 8 | 3 |
+| 4 | 2274 ms | 4173 ms | 18 | (closed before 60 s) |
+| 5 | 5140 ms | 6221 ms | 29 | (closed before 60 s) |
+
+**The nine probed slow submits (142-581 ms):**
+- In every one, the probe thread's syncpoint read (host1x, through the GPU service) answered in under 1 ms. Its GPU timer call
+  (`nvGpuGetTimestamp`) waited for nearly the whole stall each time: 575 of 581 ms, 299 of 302, 318 of 324, 285 of 289, 259 of 263,
+  141 of 142, 317 of 325, 195 of 201, 117 of 126.
+- At their start the GPU was 0 behind (4 of 9) or 2 increments behind (5 of 9): idle, or finishing the previous submit.
+- Just before them the game ran at 60 frames a second with about 13 ms of GPU idle per frame, so the GPU had not been left idle long.
+- Outside the stalls both calls were quick: syncpoint read p50 62-73 us, GPU timer p50 29-31 us.
+
+So the GPU service keeps answering, and the GPU itself is unavailable for the length of the stall. What holds it is not seen yet.
+The candidates are a clock change and this process's own GPU memory work (mapping and unmapping buffers holds the GPU's memory
+unit). Docked is still unmeasured on these builds.
+
+## log143: clocks and our GPU memory work in the probe
+
+- The probe thread also reads the GPU and memory clocks (clkrst, `lsw_hw_clock_mhz` in `hw_monitor.cpp`) every 10 ms, and prints any
+  change (`[GPUPROBE] clock change`).
+- This process's GPU memory work is timed during the window: buffer creation (`nouveau_bo_new`), the last reference (unmapping and
+  freeing) and CPU mappings (`nouveau_bo_map`). Each is kept when it took 1 ms or more or was 4 MB or bigger.
+- Each slow submit is printed 30 ms after it ends, not at 60 s. The line adds the clocks before and during it, and the GPU memory
+  work that overlapped it or ended in the 50 ms before: counts, KB, how many were already running at its start, and the longest.
+- `tools/boot_ab.py` counts, per launch, the slow submits overlapped by our GPU memory work and those that saw a clock change.
+
+**Emulator (`emu_test.py`, quick route, `LSWTCS_GPUPROBE=1`):** same game as the baseline, no crash. Probe: 4141 submits, 2086
+GPU memory operations kept, no clock change, no slow submit.
+
+**Build `0.0.99-log143`** (`build-nvpgo`, PGO use; `bo_check.cpp` and `hw_monitor.cpp` changed). NRO `e9b9b7c7…`, ELF kept privately.
+`validate_tcs360_switch.py` passed. Staged with `env.txt` from `profiles/hardware-ab.env`.
+
+**Console test:** as for log142: six launches alternating handheld and docked, each to the title menu for about 40 s, closed by
+HOME (five handheld if no dock is at hand). Read with `tools/boot_ab.py --by mode` and the `[GPUPROBE]` lines.

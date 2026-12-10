@@ -108,6 +108,23 @@ extern "C" int lsw_core3_active();
 extern "C" void lsw_prof_note_draws(uint32_t draws);
 bool lsw_bg_submit(size_t bytes, std::function<void()> run);   // log_async.cpp: slow file work off this thread
 bool lsw_bg_submit_other(size_t bytes, std::function<void()> run);
+// From the LOTR port (lotr360-nx builds 270-274): sd_pack.cpp (LSWTCS_SDPACK) and sd_io.cpp (LSWTCS_SDIO, LSWTCS_WRITEBATCH).
+void lsw_pack_set_progs_path(const std::string& path);
+void lsw_pack_open_all();
+bool lsw_pack_files_first();
+bool lsw_pack_on();
+bool lsw_pack_prog_has(uint64_t key);
+bool lsw_pack_prog_get(uint64_t key, std::vector<uint8_t>& raw);
+bool lsw_pack_prog_put(uint64_t key, const void* data, size_t size);
+bool lsw_pack_migrate_on();
+void lsw_pack_prog_migrate(uint64_t key, const void* data, size_t size);
+std::vector<uint64_t> lsw_pack_prog_keys();
+void lsw_pack_note_file_write(uint64_t ns);
+extern "C" void lsw_pack_tick();
+extern "C" void lsw_sdio_tick();
+extern "C" void lsw_sdio_name_thread(const char* name);
+extern "C" bool lsw_writes_batched();
+extern "C" bool lsw_app_away();
 int lsw_capture_open(const char* path, size_t size_guess);
 bool lsw_capture_write(int fd, const uint8_t* data, size_t size);
 void lsw_capture_close(int fd, size_t final_size);
@@ -192,7 +209,52 @@ PFN_BufferStorage p_glBufferStorage = nullptr;   // GL 4.4 / ARB_buffer_storage 
 #define GL_DYNAMIC_STORAGE_BIT 0x0100
 #endif
 
+// From lotr360-nx gl_backend.cpp (new_player_setup, LOTR builds 262 and 270). LSWTCS_NEWPLAYER=1 plays as a new player would,
+// without touching the real data: Mesa's shader caches (GLSL and lsw_nvc0.bin), the saved-program list (glprogs2) and bopool.bin
+// go to sdmc:/lswtcs/newplayer, emptied at every boot; the translation cache (gl_xlate_cache.cc, its file in glprogs2) is turned
+// off. LSWTCS_NEWPLAYER=2 keeps the folder (a second run over what the first one saved). Why in TCS: the SD-card A/Bs from the
+// LOTR port (LSWTCS_SDPACK_AB, LSWTCS_WRITEAB) measure the cost of writing new shader-cache entries, which a console whose
+// caches already hold every program barely writes.
+std::string g_proglist_dir = "glprogs2";
+std::string g_data_prefix;   // "" (sdmc:/lswtcs, the working directory) or "sdmc:/lswtcs/newplayer/"
+unsigned empty_tree(const std::string& dir) {
+    unsigned n = 0;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return 0;
+    std::vector<std::string> subdirs, files;
+    while (dirent* e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        const std::string path = dir + "/" + e->d_name;
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) subdirs.push_back(path);
+        else files.push_back(path);
+    }
+    closedir(d);
+    for (const auto& f : files) if (remove(f.c_str()) == 0) ++n;
+    for (const auto& sd : subdirs) { n += empty_tree(sd); rmdir(sd.c_str()); }
+    return n;
+}
+
+void new_player_setup() {
+    const char* np = getenv("LSWTCS_NEWPLAYER");
+    if (!np || (np[0] != '1' && np[0] != '2')) return;
+    const bool keep = np[0] == '2';
+    constexpr const char* kDir = "sdmc:/lswtcs/newplayer";
+    mkdir(kDir, 0777);
+    const unsigned removed = keep ? 0 : empty_tree(kDir);
+    const std::string cache = std::string(kDir) + "/mesacache";
+    mkdir(cache.c_str(), 0777);
+    setenv("MESA_GLSL_CACHE_DIR", cache.c_str(), 1);   // over env.txt too
+    setenv("LSWTCS_GLXLATE", "0", 1);
+    g_data_prefix = std::string(kDir) + "/";
+    g_proglist_dir = g_data_prefix + "glprogs2";
+    printf("[NEWPLAYER] on: shader caches, program list and bopool.bin in %s, %s (%u files removed); the real ones are not used\n",
+           kDir, keep ? "kept" : "emptied", removed);
+    fflush(stdout);
+}
+
 bool egl_init() {
+    new_player_setup();
     // Mesa's shader disk cache (switch-mesa rebuilt with it: switch/tools/build_mesa.sh): compiled
     // programs persist on the SD card, so a program is compiled once per console, not once per
     // launch. Must be set before the screen is created. Ignored by the stock switch-mesa.
@@ -418,7 +480,11 @@ bool prog_wait_mode() {
 // once) finds its programs already built by the workers in spare CPU time. =0 turns it off.
 // Bump when the generated GLSL changes for every program (saved sources from older generators would be compiled
 // at every boot for nothing): glprogs2 = pixel shaders without `precise` (2026-10-09). Old folders are left alone.
-#define LSW_PROGLIST_DIR "glprogs2"
+// LSWTCS_NEWPLAYER (from lotr360-nx gl_backend.cpp, new_player_setup, its builds 262 and 270) moves this folder, so it is a
+// string set at egl_init; LSW_PROGLIST_DIR names it, plp("/x") a path inside it.
+// (g_proglist_dir and g_data_prefix are defined above egl_init.)
+#define LSW_PROGLIST_DIR g_proglist_dir.c_str()
+inline std::string plp(const char* rel) { return g_proglist_dir + rel; }
 bool prog_list_on() {
     static const bool on = env_on("LSWTCS_GLPROGLIST", true);
     return on;
@@ -476,19 +542,60 @@ bool program_binary_store(uint64_t ckey, GLuint prog) {
 }
 
 // Program list on the SD card: "LSWS", 3 lengths, then the three sources.
+// From lotr360-nx gl_backend.cpp (LOTR build 270, sd_pack.cpp, LSWTCS_SDPACK=1): new programs go to glprogs2/progs.pack, one
+// append-only file, instead of one file each (a create, a write and a rename on the card); the files of earlier sessions are
+// still read. LOTR console 270p: stuck GPU submits 0.59 s a phase with the packs against 4.29 s with files (shown).
 void program_list_save(uint64_t ckey, const ProgSources& s) {
-    char path[64], tmp[72];
-    snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%016llX.glsl3", (unsigned long long)ckey);
+    if (lsw_pack_prog_has(ckey)) return;
+    char path[128], tmp[136];
+    snprintf(path, sizeof path, "%s/%016llX.glsl3", LSW_PROGLIST_DIR, (unsigned long long)ckey);
     struct stat st;
-    if (stat(path, &st) == 0) return;
+    // LOTR build 271 (LSWTCS_SDPACK_MIGRATE): no stat (each one walks the flat glprogs2 folder); a program saved as a file before
+    // goes into the pack too.
+    if (!lsw_pack_migrate_on() && stat(path, &st) == 0) return;
+    const uint32_t hdr[4] = {kSrcMagic, uint32_t(s.vs.size()), uint32_t(s.ps.size()), uint32_t(s.gs.size())};
+    if (lsw_pack_on()) {
+        std::vector<uint8_t> rec(sizeof hdr + s.vs.size() + s.ps.size() + s.gs.size());
+        uint8_t* at = rec.data();
+        memcpy(at, hdr, sizeof hdr); at += sizeof hdr;
+        for (const std::string* p : {&s.vs, &s.ps, &s.gs}) { memcpy(at, p->data(), p->size()); at += p->size(); }
+        if (lsw_pack_prog_put(ckey, rec.data(), rec.size())) return;
+    }
+    const uint64_t t0 = gp_now();
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
-    const uint32_t hdr[4] = {kSrcMagic, uint32_t(s.vs.size()), uint32_t(s.ps.size()), uint32_t(s.gs.size())};
     bool ok = fwrite(hdr, sizeof hdr, 1, f) == 1;
     for (const std::string* p : {&s.vs, &s.ps, &s.gs}) ok = ok && fwrite(p->data(), 1, p->size(), f) == p->size();
     fclose(f);
     if (!(ok && rename(tmp, path) == 0)) remove(tmp);
+    if (lsw_pack_on()) lsw_pack_note_file_write(gp_now() - t0);
+}
+// From lotr360-nx gl_backend.cpp (LOTR build 270-271): a record of the program list, read from the pack or a whole file.
+bool program_list_parse(const uint8_t* d, size_t n, ProgSources& s) {
+    uint32_t hdr[4] = {};
+    if (n < sizeof hdr) return false;
+    memcpy(hdr, d, sizeof hdr);
+    if (!(hdr[0] == kSrcMagic && hdr[1] && hdr[1] < (8u << 20) && hdr[2] < (8u << 20) && hdr[3] < (8u << 20))) return false;
+    if (n != sizeof hdr + size_t(hdr[1]) + hdr[2] + hdr[3]) return false;
+    const char* at = reinterpret_cast<const char*>(d) + sizeof hdr;
+    s.vs.assign(at, hdr[1]); at += hdr[1];
+    s.ps.assign(at, hdr[2]); at += hdr[2];
+    s.gs.assign(at, hdr[3]);
+    return true;
+}
+bool program_file_bytes(const char* path, std::vector<uint8_t>& out) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fseek(f, 0, SEEK_END) == 0;
+    const long n = ok ? ftell(f) : -1;
+    ok = ok && n > 0 && n < (32l << 20) && fseek(f, 0, SEEK_SET) == 0;
+    if (ok) {
+        out.resize(size_t(n));
+        ok = fread(out.data(), 1, out.size(), f) == out.size();
+    }
+    fclose(f);
+    return ok;
 }
 bool program_list_read(const char* path, ProgSources& s) {
     FILE* f = fopen(path, "rb");
@@ -545,7 +652,7 @@ uint64_t pack_check(const PackHdr& h, const PackProg* progs, const PackStage* st
     return XXH3_64bits_withSeed(blob, h.usize, c);
 }
 bool pack_read(PackData& out) {
-    FILE* f = fopen(LSW_PROGLIST_DIR "/pack.bin", "rb");
+    FILE* f = fopen(plp("/pack.bin").c_str(), "rb");
     if (!f) return false;
     std::vector<char> file;
     bool ok = fseek(f, 0, SEEK_END) == 0;
@@ -602,8 +709,9 @@ void pack_write(const PackBuild& b) {
     }
     PackHdr h{kPackMagic, kPackVersion, uint32_t(b.progs.size()), uint32_t(st.size()), uint32_t(blob.size()), uint32_t(zlen), 0};
     h.check = pack_check(h, b.progs.data(), st.data(), blob.data());
-    const char* tmp = LSW_PROGLIST_DIR "/pack.tmp";
-    const char* path = LSW_PROGLIST_DIR "/pack.bin";
+    const std::string tmp_s = plp("/pack.tmp"), path_s = plp("/pack.bin");
+    const char* tmp = tmp_s.c_str();
+    const char* path = path_s.c_str();
     FILE* f = fopen(tmp, "wb");
     bool ok = f != nullptr;
     if (f) {
@@ -662,7 +770,7 @@ constexpr uint32_t kOrderMagic = 0x4F57534Cu;   // "LSWO"
 std::vector<uint64_t> g_prog_prev_order;   // read at boot (program_cache_init), before any request
 std::vector<uint64_t> program_order_read() {
     std::vector<uint64_t> keys;
-    if (FILE* f = fopen(LSW_PROGLIST_DIR "/order.bin", "rb")) {
+    if (FILE* f = fopen(plp("/order.bin").c_str(), "rb")) {
         uint32_t hdr[2] = {};
         if (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kOrderMagic && hdr[1] <= 8192) {
             keys.resize(hdr[1]);
@@ -673,10 +781,12 @@ std::vector<uint64_t> program_order_read() {
     return keys;
 }
 void program_order_save(const std::vector<uint64_t>& keys) {
-    const char* path = LSW_PROGLIST_DIR "/order.bin";
-    const char* tmp = LSW_PROGLIST_DIR "/order.tmp";
+    const std::string path_s = plp("/order.bin"), tmp_s = plp("/order.tmp");
+    const char* path = path_s.c_str();
+    const char* tmp = tmp_s.c_str();
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
+    if (lsw_writes_batched()) setvbuf(f, nullptr, _IOFBF, 128 << 10);   // LOTR build 273: one write
     const uint32_t hdr[2] = {kOrderMagic, uint32_t(keys.size())};
     const bool ok = fwrite(hdr, sizeof hdr, 1, f) == 1 && fwrite(keys.data(), sizeof(uint64_t), keys.size(), f) == keys.size();
     fclose(f);
@@ -687,17 +797,26 @@ void program_order_save(const std::vector<uint64_t>& keys) {
 // Render thread: the first request of each program this session. Saved every 32 programs up to 2048 (log71; log70 saved at 32, 128,
 // 256, 512 and 1024 only, and a session asks for about 300-400, so the hub's later programs missed the file), this session's
 // order first, then the previous order's keys not asked for yet (a short session keeps the older tail).
-void note_program_use(uint64_t ckey) {
-    static std::unordered_set<uint64_t> seen;
-    static std::vector<uint64_t> order;
-    if (!prog_list_on() || !seen.insert(ckey).second) return;
-    order.push_back(ckey);
-    const size_t n = order.size();
-    if (n % 32 != 0 || n > 2048) return;
-    auto keys = std::make_shared<std::vector<uint64_t>>(order);
+// From lotr360-nx gl_backend.cpp (LOTR build 273, T6 of its docs/09): with LSWTCS_WRITEBATCH (sd_io.cpp, default on) a save is
+// only marked here and lists_tick writes order.bin once a minute or on HOME (LOTR's emulator census: 9-12 small-file operations
+// a minute from order.bin and levels.bin rewritten every 32 programs, each a temp file, a delete and a rename).
+std::unordered_set<uint64_t> g_order_seen;
+std::vector<uint64_t> g_order;
+bool g_order_pending = false;
+void program_order_submit() {
+    g_order_pending = false;
+    auto keys = std::make_shared<std::vector<uint64_t>>(g_order);
     for (uint64_t k : g_prog_prev_order)
-        if (keys->size() < 8192 && !seen.count(k)) keys->push_back(k);
+        if (keys->size() < 8192 && !g_order_seen.count(k)) keys->push_back(k);
     lsw_bg_submit_other(keys->size() * 8, [keys] { program_order_save(*keys); });
+}
+void note_program_use(uint64_t ckey) {
+    if (!prog_list_on() || !g_order_seen.insert(ckey).second) return;
+    g_order.push_back(ckey);
+    const size_t n = g_order.size();
+    if (n % 32 != 0 || n > 2048) return;
+    if (lsw_writes_batched()) g_order_pending = true;   // saved by lists_tick
+    else program_order_submit();
 }
 
 // log78: programs by level (glprogs2/levels.bin; LSWTCS_GLPROGLEVEL, default on). Run 79: the saved programs are queued in the last
@@ -723,7 +842,7 @@ bool prog_level_on() {
 uint64_t level_pair(uint64_t level, uint64_t key) { return level * 0x9E3779B97F4A7C15ull ^ key; }
 LevelLists program_levels_read() {
     LevelLists out;
-    FILE* f = fopen(LSW_PROGLIST_DIR "/levels.bin", "rb");
+    FILE* f = fopen(plp("/levels.bin").c_str(), "rb");
     if (!f) return out;
     uint32_t hdr[2] = {};
     if (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kLevelsMagic && hdr[1] <= kLevelsMax) {
@@ -740,10 +859,12 @@ LevelLists program_levels_read() {
     return out;
 }
 void program_levels_save(const std::vector<std::pair<uint64_t, std::vector<uint64_t>>>& levels) {
-    const char* path = LSW_PROGLIST_DIR "/levels.bin";
-    const char* tmp = LSW_PROGLIST_DIR "/levels.tmp";
+    const std::string path_s = plp("/levels.bin"), tmp_s = plp("/levels.tmp");
+    const char* path = path_s.c_str();
+    const char* tmp = tmp_s.c_str();
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
+    if (lsw_writes_batched()) setvbuf(f, nullptr, _IOFBF, 256 << 10);   // LOTR build 273: one write
     const uint32_t hdr[2] = {kLevelsMagic, uint32_t(levels.size())};
     bool ok = fwrite(hdr, sizeof hdr, 1, f) == 1;
     for (const auto& [level, keys] : levels) {
@@ -781,7 +902,18 @@ void note_level_use(uint64_t ckey) {
     if (!g_level_seen.insert(level_pair(g_level_hash, ckey)).second) return;
     std::vector<uint64_t>& keys = g_level_now[g_level_hash];
     if (keys.size() < kLevelKeysMax) keys.push_back(ckey);
-    if (++g_level_unsaved >= 32) program_levels_flush();
+    if (++g_level_unsaved >= 32 && !lsw_writes_batched()) program_levels_flush();   // batched: lists_tick saves
+}
+// From lotr360-nx gl_backend.cpp (LOTR build 273), render thread once per replay: batched (LSWTCS_WRITEBATCH / WRITEAB), the lists
+// are saved once a minute, or at once when the game is left (HOME). A level change still flushes levels.bin (level_watch).
+void lists_tick() {
+    static uint64_t last = 0;
+    if (!g_order_pending && g_level_unsaved < 32) return;
+    const uint64_t now = armTicksToNs(armGetSystemTick());
+    if (lsw_writes_batched() && !lsw_app_away() && now - last < 60000000000ull) return;
+    last = now;
+    if (g_order_pending) program_order_submit();
+    if (g_level_unsaved) program_levels_flush();
 }
 // Render thread: the queue becomes [asked for by the game] [this level's saved programs, in its order] [the rest]; later copies of a
 // key are dropped (a worker would skip them anyway, and two adjacent copies could be built twice at once).
@@ -827,7 +959,7 @@ constexpr uint32_t kBoPoolMagic = 0x4257534Cu;   // "LSWB"
 void bopool_read() {
     if (!lsw_bo_pool_seed) return;
     std::vector<LswBoPoolDemand> v;
-    if (FILE* f = fopen("bopool.bin", "rb")) {
+    if (FILE* f = fopen((g_data_prefix + "bopool.bin").c_str(), "rb")) {
         uint32_t hdr[2] = {};
         if (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kBoPoolMagic && hdr[1] <= 1024) {
             v.resize(hdr[1]);
@@ -844,14 +976,15 @@ void bopool_save() {
     v->resize(lsw_bo_pool_demand(v->data(), v->size()));
     if (v->empty()) return;
     lsw_bg_submit_other(v->size() * sizeof(LswBoPoolDemand), [v] {
-        FILE* f = fopen("bopool.tmp", "wb");
+        const std::string tmp_s = g_data_prefix + "bopool.tmp", bin_s = g_data_prefix + "bopool.bin";
+        FILE* f = fopen(tmp_s.c_str(), "wb");
         if (!f) return;
         const uint32_t hdr[2] = {kBoPoolMagic, uint32_t(v->size())};
         const bool ok = fwrite(hdr, sizeof hdr, 1, f) == 1 && fwrite(v->data(), sizeof(LswBoPoolDemand), v->size(), f) == v->size();
         fclose(f);
-        if (!ok) { remove("bopool.tmp"); return; }
-        remove("bopool.bin");   // the SD card's rename does not replace
-        if (rename("bopool.tmp", "bopool.bin") != 0) remove("bopool.tmp");
+        if (!ok) { remove(tmp_s.c_str()); return; }
+        remove(bin_s.c_str());   // the SD card's rename does not replace
+        if (rename(tmp_s.c_str(), bin_s.c_str()) != 0) remove(tmp_s.c_str());
     });
 }
 
@@ -1240,7 +1373,10 @@ void program_cache_init() {
         for (const auto& kv : g_level_prev) n += kv.second.size();
         printf("[GLPROG] programs by level: %zu levels, %zu entries from earlier sessions\n", g_level_prev.size(), n);
     }
+    lsw_pack_set_progs_path(plp("/progs.pack"));   // from the LOTR port (sd_pack.cpp, LSWTCS_SDPACK)
     auto read_list = [] {
+        lsw_sdio_name_thread("prog_reader");   // its card calls under a name in [SDIO]
+        lsw_pack_open_all();   // LOTR build 271: the packs' headers read here, off the render and compile threads
         const uint64_t t0 = gp_now();
         uint32_t queued = 0, ordered = 0;
         std::unordered_set<std::string> done;   // file names already read through the order
@@ -1249,7 +1385,7 @@ void program_cache_init() {
         PackData pk;
         const bool pack_ok = use_pack && pack_read(pk);
         struct stat pst;
-        const bool pack_exists = stat(LSW_PROGLIST_DIR "/pack.bin", &pst) == 0;
+        const bool pack_exists = stat(plp("/pack.bin").c_str(), &pst) == 0;
         // A new pack: none yet (or a bad one) where packs are on, or loose files the pack lacks (found below).
         std::shared_ptr<PackBuild> build;
         if (prog_pack_on() && (use_pack ? !pack_ok : !pack_exists)) build = std::make_shared<PackBuild>();
@@ -1268,16 +1404,32 @@ void program_cache_init() {
             }
             g_prog_cv.notify_one();
         };
+        uint32_t from_progs_pack = 0;
+        std::vector<uint8_t> rec;
         auto queue_file = [&](const char* n) {
-            char path[64];
-            snprintf(path, sizeof path, LSW_PROGLIST_DIR "/%s", n);
+            char path[192];
+            snprintf(path, sizeof path, "%s/%s", LSW_PROGLIST_DIR, n);
             ProgSources s;
-            if (!program_list_read(path, s)) { remove(path); return false; }
+            // From the LOTR port (build 271): the whole file read once, parsed, and packed (LSWTCS_SDPACK_MIGRATE) under its key.
+            if (!program_file_bytes(path, rec) || !program_list_parse(rec.data(), rec.size(), s)) { remove(path); return false; }
             ++loose_read;
+            lsw_pack_prog_migrate(strtoull(std::string(n, 16).c_str(), nullptr, 16), rec.data(), rec.size());
             if (build) build->add(strtoull(n, nullptr, 16), s);
             queue_sources(std::move(s));
             return true;
         };
+        // From the LOTR port (build 270): a program from glprogs2/progs.pack (sd_pack.cpp).
+        std::unordered_set<uint64_t> packed_done;
+        auto queue_progs_pack = [&](uint64_t k) {
+            if (!packed_done.insert(k).second) return true;
+            ProgSources s;
+            if (!lsw_pack_prog_get(k, rec) || !program_list_parse(rec.data(), rec.size(), s)) return false;
+            ++from_progs_pack;
+            if (build) build->add(k, s);
+            queue_sources(std::move(s));
+            return true;
+        };
+        const bool files_first = lsw_pack_files_first();   // LOTR build 272: LSWTCS_SDPACK_BOOTAB's odd launches
         if (pack_ok) {
             // Loose files the pack lacks: names only, one directory listing.
             std::unordered_map<uint64_t, uint32_t> in_pack;
@@ -1324,21 +1476,42 @@ void program_cache_init() {
             char n[32];
             snprintf(n, sizeof n, "%016llX.glsl3", (unsigned long long)k);
             if (done.count(n)) continue;
-            struct stat st;
-            if (stat((std::string(LSW_PROGLIST_DIR "/") + n).c_str(), &st) != 0) continue;
-            done.insert(n);
             const uint32_t before = queued;
-            queue_file(n);
+            if (!files_first && lsw_pack_prog_has(k)) {   // LOTR build 270: the append-only pack first
+                done.insert(n);
+                queue_progs_pack(k);
+                ordered += queued - before;
+                continue;
+            }
+            struct stat st;
+            if (stat((plp("/") + n).c_str(), &st) != 0) {
+                if (files_first && lsw_pack_prog_has(k)) { done.insert(n); queue_progs_pack(k); ordered += queued - before; }
+                continue;
+            }
+            done.insert(n);
+            if (!queue_file(n) && lsw_pack_prog_has(k)) queue_progs_pack(k);
             ordered += queued - before;
         }
+        auto progs_pack_rest = [&] {
+            for (uint64_t k : lsw_pack_prog_keys()) {
+                char n[32];
+                snprintf(n, sizeof n, "%016llX.glsl3", (unsigned long long)k);
+                if (done.insert(n).second) queue_progs_pack(k);
+            }
+        };
+        if (!pack_ok && !files_first) progs_pack_rest();
         if (DIR* d = pack_ok ? nullptr : opendir(LSW_PROGLIST_DIR)) {
             while (dirent* de = readdir(d)) {
                 const char* n = de->d_name;
                 if (strlen(n) != 22 || strcmp(n + 16, ".glsl3") != 0 || done.count(n)) continue;
+                done.insert(n);
                 queue_file(n);
             }
             closedir(d);
         }
+        if (!pack_ok && files_first) progs_pack_rest();
+        printf("[GLPROG] %u saved programs from glprogs2/progs.pack (LSWTCS_SDPACK)%s\n", from_progs_pack,
+               lsw_pack_migrate_on() ? ", files read packed too (LSWTCS_SDPACK_MIGRATE)" : "");
         printf("[GLPROG] %u saved programs queued for background compile in %llu ms, %u of them first in the last session's order (%zu keys)\n",
                queued, (unsigned long long)((gp_now() - t0) / 1000000), ordered, g_prog_prev_order.size());
         if (pack_ok)
@@ -3564,6 +3737,8 @@ uint32_t g_ab_changes = 0;
 // above. A toggled state holds until the next press ([ABTOGGLE]; frames.log writes it as "# ab STATE" like any state). For a
 // fault that shows in one place: the tester stands there and steps through the suspects.
 extern "C" void lsw_gpu_boost_set(bool on);   // hw_monitor.cpp (log92, state v)
+extern "C" void lsw_vsimem_ab_set(int on);     // kernel_stubs.cpp (from LOTR build 225): 0
+extern "C" void lsw_xaudio_ab_set(int on);     // kernel_stubs.cpp (from LOTR's XAudio fixes): x
 void ab_cycle_tick() {
     static const uint64_t period_ns = [] { const char* e = getenv("LSWTCS_ABCYCLE"); return uint64_t(e ? atoi(e) : 0) * 1000000000ull; }();
     static const bool toggles_set = [] { const char* e = getenv("LSWTCS_ABTOGGLE"); return e && *e; }();
@@ -3726,6 +3901,8 @@ void ab_cycle_tick() {
     lsw_quantum_div_set(has('Q') ? 4 : 0);
     g_polyofs_on = has('O');
     g_handover_ab = has('o');   // o (log123): resolve hand-over instead of the copy (gl_rt.inc resolve_hand_over)
+    lsw_vsimem_ab_set(has('0'));   // 0 (from LOTR build 225): draws run the VS microcode copied at its IM_LOAD, as the GPU does (LSWTCS_VSIMEM=1)
+    lsw_xaudio_ab_set(has('x'));   // x (from LOTR): XAudio's driver wait without a timeout and its credit given back (LSWTCS_XAWAITINF, LSWTCS_XACREDIT)
     g_sc.key_valid = false;
     stitch_set(has('S'));
     ++g_ab_changes;
@@ -4066,6 +4243,9 @@ PresentSrc replay() {
     g_replay_serial = f.serial;
     ++g_replays;
     level_watch();
+    lists_tick();       // from the LOTR port (build 273): order.bin / levels.bin batched
+    lsw_pack_tick();    // from the LOTR port (build 270): LSWTCS_SDPACK appends (sd_pack.cpp)
+    lsw_sdio_tick();    // from the LOTR port (build 272): LSWTCS_SDIO census, LSWTCS_WRITEAB phases (sd_io.cpp)
     // log119: the kept nvc0 translations reach the card every 300 replays (Mesa writes them through a 256 KB buffer, and a
     // session closed from the HOME menu never flushes it), on the background file thread.
     if (lsw_nvc0_disk_flush && g_replays % 300 == 0) lsw_bg_submit_other(1, [] { lsw_nvc0_disk_flush(); });

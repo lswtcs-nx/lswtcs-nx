@@ -57,13 +57,29 @@ bool stream_write(Stream& s) {
 }
 
 Thread g_writer;   // log99: moved to core 3 from outside, after env.txt is read (it starts before)
+// From lotr360-nx source/switch/source/log_async.cpp (LOTR build 273): LSWTCS_WRITEBATCH / LSWTCS_WRITEAB (sd_io.cpp). Batched, a
+// ring is written when a quarter full, 10 s after the last write, or at once when the game is left (HOME). LOTR console 272p: this
+// writer made ~1,000 writes of ~1 KB a minute, 16-35 s of card time a minute, single writes up to 7 s; 273p A/B by minute: card
+// write time 3.6 against 70.6 s a minute, hitch time 1.4 against 13.7 s.
+extern "C" bool lsw_writes_batched() __attribute__((weak));
+extern "C" bool lsw_app_away() __attribute__((weak));
 void writer_main(void*) {
     lsw_prof_register("log_writer", -1);
+    uint64_t last_ns = armTicksToNs(armGetSystemTick());
     for (;;) {
         bool any = false;
-        mutexLock(&g_write_lock);
-        for (Stream& s : g_streams) if (s.fd >= 0) any |= stream_write(s);
-        mutexUnlock(&g_write_lock);
+        const bool batched = lsw_writes_batched && lsw_writes_batched() && !(lsw_app_away && lsw_app_away());
+        const uint64_t now = armTicksToNs(armGetSystemTick());
+        bool due = !batched || now - last_ns >= 10000000000ull;
+        if (!due)
+            for (Stream& s : g_streams)
+                if (s.fd >= 0 && s.head.load(std::memory_order_acquire) - s.tail.load(std::memory_order_relaxed) >= s.cap / 4) due = true;
+        if (due) {
+            mutexLock(&g_write_lock);
+            for (Stream& s : g_streams) if (s.fd >= 0) any |= stream_write(s);
+            mutexUnlock(&g_write_lock);
+            if (any) last_ns = now;
+        }
         if (!any) svcSleepThread(50000000);
     }
 }

@@ -284,7 +284,7 @@ option(LSW_DEKO_BACKEND "Use the live native Deko renderer" OFF)
 if(LSW_DEKO_BACKEND)
     set(LSW_RENDERER_SOURCES source/deko_backend.cpp source/deko_resources.cpp)
 else()
-    set(LSW_RENDERER_SOURCES source/gl_backend.cpp source/mesa_shim.cpp source/bo_check.cpp)
+    set(LSW_RENDERER_SOURCES source/gl_backend.cpp source/mesa_shim.cpp source/bo_check.cpp source/sd_pack.cpp source/sd_io.cpp)
 endif()
 if(LSW_DEKO_BACKEND)
     # Reuse Xenia's interpreter in isolation; it reads through checked snapshots.
@@ -385,6 +385,16 @@ else()
     target_link_options(lswtcs PRIVATE -Wl,--wrap=nouveau_bo_new -Wl,--wrap=nouveau_bo_name_ref
         -Wl,--wrap=nouveau_bo_ref -Wl,--wrap=nouveau_bo_map -Wl,--wrap=nouveau_bo_wait
         -Wl,--wrap=nvGpuChannelKickoff)   # log81: GPU submit times (bo_check.cpp)
+    # From the LOTR port (lotr360-nx builds 270-274): the card traffic per thread and minute (sd_io.cpp, LSWTCS_SDIO=1) and the
+    # 256 KB buffer for lsw_nvc0.bin (LSWTCS_NVC0BUF).
+    target_link_options(lswtcs PRIVATE -Wl,--wrap=fsFileRead -Wl,--wrap=fsFileWrite -Wl,--wrap=fsFileFlush -Wl,--wrap=fsFsCreateFile
+        -Wl,--wrap=fsFsRenameFile -Wl,--wrap=fsFsDeleteFile -Wl,--wrap=fsFsOpenFile
+        -Wl,--wrap=fopen)
+    if(EXISTS "${LSW_MESA_CACHE_LIB}/libEGL.a")
+        # Mesa's GLSL cache entries into one append-only file (sd_pack.cpp, LSWTCS_SDPACK). Stock Mesa has no disk cache.
+        target_compile_definitions(lswtcs PRIVATE LSW_MESA_DISK_CACHE_WRAP=1)
+        target_link_options(lswtcs PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=disk_cache_get)
+    endif()
 endif()
 target_link_options(lswtcs PRIVATE
     -Wl,--gc-sections
@@ -394,8 +404,16 @@ target_link_options(lswtcs PRIVATE
     -Wl,--wrap=__cxa_throw                 # log libstdc++ throws (no EH in the runtime)
     -Wl,--wrap=__malloc_lock               # DIAG: malloc lock contention (platform_switch.cpp)
     -Wl,--wrap=thrd_create                 # newlib thrd_success = 4, Mesa expects 0 (platform_switch.cpp)
-    -Wl,--section-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/hot_order.ld   # sampled guest functions together, hottest first (tools/make_hot_order.py)
     -Wl,-Map=lswtcs.map)
+# Sampled guest functions together, hottest first (tools/make_hot_order.py). LSW_HOT_ORDER_PGO_NAMES=ON: hot_order_pgo.ld, the same
+# list naming PGO's .text.hot.X/.text.unlikely.X too (from lotr360-nx tools/hot_order.py, its build 276); 497 of the 2,042 functions
+# are in those sections in build-nvpgo, so hot_order.ld leaves them where they were. OFF by default until a console pass measures it.
+option(LSW_HOT_ORDER_PGO_NAMES "Ordering file also names PGO's .text.hot/.text.unlikely sections" OFF)
+if(LSW_HOT_ORDER_PGO_NAMES)
+    target_link_options(lswtcs PRIVATE -Wl,--section-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/hot_order_pgo.ld)
+else()
+    target_link_options(lswtcs PRIVATE -Wl,--section-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/hot_order.ld)
+endif()
 # rpmalloc as the process allocator (third_party/rpmalloc/rpmalloc_switch.c): per-thread caches instead
 # of newlib's single malloc lock, which serialised parallel shader builds. -DLSW_RPMALLOC=OFF = newlib.
 option(LSW_RPMALLOC "Use rpmalloc for malloc/free" ON)
@@ -421,7 +439,7 @@ else()
         if(LSW_PGO STREQUAL "generate")
             set(LSW_NACP_VERSION "0.0.99-log97nvg")   # log97: the instrumented NRO of log96's code (wide counts)
         elseif(LSW_PGO STREQUAL "use")
-            set(LSW_NACP_VERSION "0.0.99-log143")   # log107: the image from default.xex, built-in player settings, file checks; log108: log text; log109: shader translations saved on the SD card; log110: scripted input and pad recording; log111: [WORK], [CHAIN], waitloads; log112: save copy to and from the SD card; log113: frame-exact input, fixed frame time; log114: shader translation off the guest thread (LSWTCS_GLXLATEASYNC); log115: programs asked for while translations finish (taken out in log116); log116: nvc0 translations kept on the SD card; log117: written in 256 KB blocks; log118: the exece break before the main loop's end (LSWTCS_GLLOOPEND); log119: nvc0 file flushed every 300 replays; log120: pixel outputs without invariant (LSWTCS_GLPSINVARIANT=0); log121: vertex invariance on the position only (LSWTCS_GLVSPOSINV=1); log122: translation cache tied to the translator, not the build; log123: resolve hand-over (LSWTCS_GLHANDOVER=1); log124: hand-over on by default; log125: the ring walker on core 3 (A/B state t); log126: lean walker (A/B state n); log127: title movie decodes (VMX128 constant registers, empty eqv), critical sections block after 20 ms of yields; log128: state n in the built-in player settings; log129: the movies' video through FFmpeg's WMV3 decoder (LSWTCS_MOVIEFF); log130: exited threads stay out of the scheduler (the movie's end), scheduler stall watchdog, texture copies during movies (LSWTCS_TEXSNAP=m); log131: decommitted virtual pages read as zero again (the movie's second play); log132: movie fences wait for the renderer (LSWTCS_MOVIEFENCE), released reservations reused and the virtual heap kept off physical memory (LSWTCS_VREUSE); log133: the movie fence allows the renderer one frame of lag (LSWTCS_MOVIEFENCELAG); log134: past the virtual heap, reservations from the range after the image (the heap patch's range); log135: reservations past the 512 MB mapped on commit (LSWTCS_VEXT), pointer checks widened, released ranges not reused (LSWTCS_VREUSEFREE); log136: the range after the image starts above the main stack, the reservation range mapped at once; log137: release candidate, the reservation range and the range after the stack off by default (LSWTCS_VEXT, LSWTCS_VEXTRA); log138: the off-turn walk may also take core 0 (A/B state y); log139: y in the built-in player settings; log140: three cuts from the LOTR port (A/B states !, a, s); log141: ! and a in the built-in player settings, the saved programs from one file, a boot hold for saved programs; log142: the saved-program pack off by default, GPU submit probe (LSWTCS_GPUPROBE); log143: the probe adds clocks and our GPU memory work
+            set(LSW_NACP_VERSION "0.0.99-log144")   # log107: the image from default.xex, built-in player settings, file checks; log108: log text; log109: shader translations saved on the SD card; log110: scripted input and pad recording; log111: [WORK], [CHAIN], waitloads; log112: save copy to and from the SD card; log113: frame-exact input, fixed frame time; log114: shader translation off the guest thread (LSWTCS_GLXLATEASYNC); log115: programs asked for while translations finish (taken out in log116); log116: nvc0 translations kept on the SD card; log117: written in 256 KB blocks; log118: the exece break before the main loop's end (LSWTCS_GLLOOPEND); log119: nvc0 file flushed every 300 replays; log120: pixel outputs without invariant (LSWTCS_GLPSINVARIANT=0); log121: vertex invariance on the position only (LSWTCS_GLVSPOSINV=1); log122: translation cache tied to the translator, not the build; log123: resolve hand-over (LSWTCS_GLHANDOVER=1); log124: hand-over on by default; log125: the ring walker on core 3 (A/B state t); log126: lean walker (A/B state n); log127: title movie decodes (VMX128 constant registers, empty eqv), critical sections block after 20 ms of yields; log128: state n in the built-in player settings; log129: the movies' video through FFmpeg's WMV3 decoder (LSWTCS_MOVIEFF); log130: exited threads stay out of the scheduler (the movie's end), scheduler stall watchdog, texture copies during movies (LSWTCS_TEXSNAP=m); log131: decommitted virtual pages read as zero again (the movie's second play); log132: movie fences wait for the renderer (LSWTCS_MOVIEFENCE), released reservations reused and the virtual heap kept off physical memory (LSWTCS_VREUSE); log133: the movie fence allows the renderer one frame of lag (LSWTCS_MOVIEFENCELAG); log134: past the virtual heap, reservations from the range after the image (the heap patch's range); log135: reservations past the 512 MB mapped on commit (LSWTCS_VEXT), pointer checks widened, released ranges not reused (LSWTCS_VREUSEFREE); log136: the range after the image starts above the main stack, the reservation range mapped at once; log137: release candidate, the reservation range and the range after the stack off by default (LSWTCS_VEXT, LSWTCS_VEXTRA); log138: the off-turn walk may also take core 0 (A/B state y); log139: y in the built-in player settings; log140: three cuts from the LOTR port (A/B states !, a, s); log141: ! and a in the built-in player settings, the saved programs from one file, a boot hold for saved programs; log142: the saved-program pack off by default, GPU submit probe (LSWTCS_GPUPROBE); log143: the probe adds clocks and our GPU memory work; log144: fixes from the LOTR port, all off by default (thread ids, XAudio wait and credit as A/B state x, VS microcode copy, SD-card shader packs and batched writes, new-player mode, PGO names in the hot order)
         endif()
     else()
         set(LSW_NACP_VERSION "0.0.99-log93")

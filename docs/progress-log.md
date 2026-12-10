@@ -5759,3 +5759,67 @@ A docked launch of these builds has not been made.
 **Decision (6 December 2026):** the title menu's handheld stall is left as a known issue (`docs/known-issues.md`), since what
 holds the GPU is outside the port. `LSWTCS_GPUPROBE` leaves `hardware-ab.env`; the probe stays in the code, off by default.
 No new build: log143 with the probe off behaves as log142's game.
+
+## log144: fixes from the LOTR port, off by default (10 December 2026)
+
+The LEGO LOTR port (lotr360-nx) runs on this runtime and fixed, on its own console, problems this port shares or might share.
+Each item was checked in TCS first; what went in is copied with a header naming the LOTR source file. No clock change: the CPU,
+memory and GPU clocks stay as they were (GPU 0x92220008, state `v`).
+
+**In, off by default (a key or A/B letter turns each on):**
+- **Thread ids** (`kernel_stubs.cpp`, `LSWTCS_THREADIDS=1`). GetCurrentThreadId here is `sub_82533320` (`[[r13+256]+0x14C]`), 21
+  callers: the D3D device's owner test (device+10888, `sub_822AFD38` stores it; `sub_822A6A60`, `822A6FE0`, `822A81E8`,
+  `822C81A0` compare it), the C runtime and the file layer. Every PCR was zero-filled, so every guest thread had id 0. In LOTR
+  this made XAudio's DestroyVoice a no-op and the sound heap filled. Here `[XMACOUNT]` (new) shows XMA contexts released as
+  they are created (emulator: 806 created, 768 released, 38 live), so that leak does not happen in TCS; the change stays off.
+- **XAudio's render-driver wait and credit** (`kernel_stubs.cpp`, A/B state `x`, or `LSWTCS_XAWAITINF=1`, `LSWTCS_XACREDIT=1`).
+  `KeWaitForMultipleObjects` treated a NULL timeout as a 16 ms poll; on the 360 it is infinite (`KeWaitForSingleObject` here
+  already was). With `x` the XAudio worker's wait has no limit, still off the turn, and a callback that submits no frame gives
+  its credit back. Emulator: the callback's wait went past 16 ms 512+ times a run and got `STATUS_TIMEOUT` (with `x`: longest
+  9.7 s, during a load); `[XACREDIT]` never fired. Whether this changes audio silence is for the console.
+- **VS microcode copied at IM_LOAD** (`kernel_stubs.cpp`, state `0` or `LSWTCS_VSIMEM=1`; `LSWTCS_VSIMEM_COUNT=1` counts).
+  Emulator: 2.9 M draws checked, 0 ran a VS slot whose bytes changed after its IM_LOAD; off.
+- **SD card** (new `sd_pack.cpp`, `sd_io.cpp`, from LOTR builds 270-274): shader-cache entries packed into one append-only file
+  each (`mesacache/lsw_glsl.pack`, `glprogs2/progs.pack`; `LSWTCS_SDPACK=1`, in-session A/B `LSWTCS_SDPACK_AB=seconds`; Mesa's
+  `disk_cache_put`/`get` wrapped at link); our small writes batched (`LSWTCS_WRITEBATCH=1`, A/B by minute `LSWTCS_WRITEAB=1`;
+  `log_async.cpp`, order.bin and levels.bin); a 256 KB buffer for `lsw_nvc0.bin` (`LSWTCS_NVC0BUF=1`); a census of card calls by
+  thread and minute with the GPU submits of 100 ms+ (`LSWTCS_SDIO=1`, `bo_check.cpp` counts them). LOTR's console: stuck GPU
+  submits 0.59 against 4.29 s a 60 s phase with packs; hitch time 1.4 against 13.7 s a minute with batched writes. TCS's own
+  slow submits are in 42 of 43 archived handheld sessions. Emulator (`SDPACK=1`, `WRITEBATCH=1`, `NVC0BUF=1`, `SDIO=1`): same
+  game, 2,184 saved programs packed on the way (77.4 MB raw, 18.4 MB stored, 74 appends in 0.08 s), no slow submit.
+- **New-player mode** (`gl_backend.cpp`, `LSWTCS_NEWPLAYER=1`, `=2` keeps the folder): shader caches, program list and
+  `bopool.bin` in `sdmc:/lswtcs/newplayer`, emptied at boot; the translation cache off. The program-list folder is now a string
+  (`g_proglist_dir`). For the SD-card A/Bs, which measure writing new cache entries.
+- **Hot order with PGO's section names** (CMake `LSW_HOT_ORDER_PGO_NAMES=ON`, `hot_order_pgo.ld`, `make_hot_order.py
+  --pgo-names`). Under `-fprofile-use` GCC puts hot functions in `.text.hot.X` and never-run ones in `.text.unlikely.X`, which
+  `hot_order.ld`'s `.text.X` does not match: in build-nvpgo's map 492 of its 2,042 functions are in `.text.hot`, 5 in
+  `.text.unlikely`, left where they were. LOTR saw no CPU change from its version; layout only, so it needs its own pair of builds.
+
+**In, on by default:** a block-compressed fetch (DXT1-5, DXN, DXT3A/5A, CTX1) never takes a resolve's data (`gl_rt.inc`,
+`LSWTCS_TEXSRC_BC=1` the old rule). The GPU's resolve writes only uncompressed formats, so the old match could only be wrong (in
+LOTR: black objects). `[TEXSRCBC]` names on capture frames the fetches the old rule would have replaced.
+
+**Not ported, and why:**
+- 3D textures: no 3D fetch in TCS's `[GLINV]` inventories (5 console sessions).
+- PCR+0 TLS: TCS's generated code never reads `[r13+0]` (offsets 256, 268, 336, 688, 692 only).
+- Internal resolution scale: a picture-quality choice still open here ("Dynamic resolution" in "Smoke in Episode I chapter 2", above), and `gl_rt.inc` has moved
+  234 lines from LOTR's base for it, so it would be a re-implementation.
+- G-buffer tile copies handed over as one: TCS's 1280x704 targets are already handed over (36 in run 133); the refused ones are
+  small downsample copies (160x176 into 256-wide), not stitched tile rows.
+- Clear quads without glGet: TCS has no glGet per clear quad (only on capture frames).
+- A cap on boot program builds: TCS builds all ~1,780 saved programs with 0 low-memory refusals and 363-590 MB free (runs 112,
+  122, 129); its level lists only reorder the queue, so a cap would add first-use compiles.
+- Free guest threads over cores 0-2, XAudio beside the turn, the dirty-pages walk: they need LOTR's free-thread route (a pass
+  over the generated code and its free kernel stubs), which TCS lacks; TCS has U, X, N and the off-turn walk.
+- `LSW_FPCR_CONST`: TCS's default already has `!` (FZ off, no toggle writes FPCR); LOTR measured no CPU change from the
+  compile-time form, and it needs a full GameCode rebuild and a PGO retrain.
+- Native inflate: TCS's loaders use LZ2K, already native and off the turn (state X).
+
+**Build `0.0.99-log144`** (`build-nvpgo`, PGO use), NRO `67b9e3f7…`, ELF kept privately. `validate_tcs360_switch.py` passed. Emulator (`emu_test.py`, quick route):
+three runs, each "same game" as the baseline: lote-1 changes on (run 2026-12-10_01-45), SD changes on (01-54), and
+new-player mode with the SD A/B, states with `x0` and thread ids on (02-01; its first attempt stopped before the first level with every guest thread waiting for the turn after loader 824FD9A8 started, the emulator boot failure of `docs/AUTOMATED_TESTS.md`, same signature as 2 December's; the retry with the same settings finished). Guest calls per replay +4 to +8 % against the baseline in all three, also with every new change off, so not from them.
+
+**Console test (staged):** one handheld session through the 4-core forwarder, the usual route for 13 min or more, with
+`LSWTCS_NEWPLAYER=1`: states with and without `x` every 6 s, `LSWTCS_SDPACK_AB=120` and `LSWTCS_WRITEAB=1` (a 2x2 every 4
+minutes), `LSWTCS_SDIO=1`. Read: `[SDPACK]`/`[SDIO]` stuck submits and card time by phase and minute; `x` by audio silence,
+buffer empties and FPS. Each goes into the default only if its 90 % interval clears 0.

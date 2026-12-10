@@ -42,6 +42,7 @@ extern "C" void lsw_log_async_drain();
 extern "C" void lsw_hw_monitor_start();
 extern "C" void lsw_hw_profiler_start();
 extern "C" void lsw_prof_register(const char* name, int sched_id);
+extern "C" void lsw_sdio_env_ready() __attribute__((weak));   // sd_io.cpp (from the LOTR port; GL builds only)
 extern "C" void lsw_log_async_core3();   // log_async.cpp (log99): the log writer starts before env.txt is read
 
 #ifndef LSW_DATA_DIR
@@ -673,6 +674,7 @@ extern "C" bool lsw_switch_init() {
                (unsigned long long)(used >> 20), (unsigned long long)(top >> 20));
     }
     load_env_file(LSW_DATA_DIR "/env.txt");
+    if (lsw_sdio_env_ready) lsw_sdio_env_ready();   // from the LOTR port (sd_io.cpp): LSWTCS_SDIO, LSWTCS_NVC0BUF, LSWTCS_WRITEBATCH after env.txt
     lsw_log_async_core3();   // log99: the log writer runs from before env.txt; it moves now if LSWTCS_CORE3=1
 #ifdef LSW_PGO_GENERATE
     lsw_pgo_start(g_run_id);   // log93: PGO counts to sdmc:/lswtcs/pgo (lsw_pgo.cpp)

@@ -2736,11 +2736,30 @@ extern "C" int lswtcs_d070_advance(uint8_t* base, uint32_t node, uint32_t pre8) 
 // The main thread is not created via ExCreateThread, so its r13 is never set up;
 // sub_822AFB88 reads r13+256 → KPRCB → tick, and with r13=0 the tick is always 0
 // → sub_822AE698 never times out → infinite spin whenever T10 calls it.
+// Thread ids (from lotr360-nx source/LSWTCSRuntime/source/kernel_stubs.cpp, lotr_assign_thread_id; LOTR runs 223-224, console
+// gameplay 6). GetCurrentThreadId reads [[r13+256]+0x14C], the KTHREAD's thread id; here it is sub_82533320, with 21 call sites:
+// the D3D device's owner test (device+10888, stored by sub_822AFD38 and compared in sub_822A6A60/822A6FE0/822A81E8/822C81A0), the C
+// runtime and the file layer. Every PCR was zero-filled, so every guest thread had id 0 and each such test saw the owner.
+// In LOTR this made XAudio's DestroyVoice a no-op (the caller looked like XAudio's own thread) and the sound heap filled.
+// Each guest thread now gets its own non-zero id, also written to ExCreateThread's thread-id output.
+// Off by default (TCS emulator run: XMA contexts are released as created, no leak seen); LSWTCS_THREADIDS=1: on. [XMACOUNT] shows whether XMA contexts are released as they are created.
+static uint32_t assign_thread_id(uint32_t pcr) {
+    static const bool on = [] { const char* e = getenv("LSWTCS_THREADIDS"); return e && e[0] == '1'; }();
+    static std::atomic<uint32_t> next{0};
+    if (!on || !pcr) return 0;
+    uint8_t* base = g_base;  // PPC_STORE_* macros require a local named 'base'
+    const uint32_t id = ++next;   // 1, 2, 3, ... (Xenia numbers its XThreads the same way)
+    PPC_STORE_U32(pcr + 0x200 + 0x14C, id);
+    static std::atomic<int> shown{0};
+    if (shown++ < 24) { printf("[THREADID] pcr=%08X id=%u%c", pcr, id, 10); fflush(stdout); }
+    return id;
+}
 extern "C" uint32_t ppc_alloc_main_thread_pcr() {
     uint8_t* base = g_base;  // PPC_STORE_* macros require a local named 'base'
     uint32_t pcr = g_phys_alloc(0x1000);
     if (pcr) {
         lsw_guest::fill(lsw_host(pcr), 0, 0x1000);
+        assign_thread_id(pcr);
         PPC_STORE_U8(pcr + 268, 0);              // cpu_id = 0
         PPC_STORE_U32(pcr + 256, pcr + 0x200);  // PCR+256 → KPRCB at PCR+0x200
         PPC_STORE_U32(pcr + 0x200 + 88, (uint32_t)(lswtcs_now_ms() * 10000ULL));
@@ -4069,6 +4088,11 @@ PPC_FUNC(__imp__KeWaitForSingleObject) {
 // Types: 0 NotificationEvent (stays set), 1 SynchronizationEvent (auto-reset), 2 Mutant and
 // 5 Semaphore (count-down), 8/9 timers (9 = synchronization, auto-reset).
 static bool kobj_is_signaled(uint8_t* base, uint32_t o) { return (int32_t)PPC_LOAD_U32(o + 4) > 0; }
+static thread_local bool t_xaudio_worker = false;   // an XAudio render-driver worker (audio_worker_body): [XAWAIT]
+// A/B state x (gl_backend.cpp ab_cycle_tick): LSWTCS_XAWAITINF and LSWTCS_XACREDIT both on while the state has x; =1 in env.txt keeps
+// either on in every state.
+static std::atomic<bool> g_xaudio_ab{false};
+extern "C" void lsw_xaudio_ab_set(int on) { g_xaudio_ab.store(on != 0, std::memory_order_relaxed); }
 static void kobj_acquire(uint8_t* base, uint32_t o) {
     uint8_t type = PPC_LOAD_U8(o);
     if (type == 1 || type == 9) PPC_STORE_U32(o + 4, 0);
@@ -4127,6 +4151,30 @@ PPC_FUNC(__imp__KeWaitForMultipleObjects) {
             uint32_t ms = std::min<uint32_t>(16u, guest_timeout_ms(base, tptr, 16u));
             if (ms) kw_block(peek, ms);
             r = try_take();
+        }
+        // From lotr360-nx kernel_stubs.cpp (LSWTCS_LOTR_XAWAITINF; LOTR console gameplay 6, runs 224-226): XAudio's render-driver
+        // callback waited here with no timeout and submitted a frame only when the wait succeeded. The bounded poll above answered
+        // STATUS_TIMEOUT after 16 ms whenever the other side was later than that; each such answer cost the worker one of its 8
+        // credits, and after 8 the sound stopped for good. On the 360 a NULL timeout is infinite; on an XAudio render-driver worker
+        // (audio_worker_body) the wait now is too, still off the turn (kw_block yields it). Off by default until a console pass measures audio silence; LSWTCS_XAWAITINF=1: on.
+        // [XAWAIT] counts the waits that went past 16 ms there.
+        if (r < 0 && tptr == 0 && t_xaudio_worker) {
+            static const bool inf_env = [] { const char* e = getenv("LSWTCS_XAWAITINF"); return e && e[0] == '1'; }();
+            const bool inf = inf_env || g_xaudio_ab.load(std::memory_order_relaxed);
+            static std::atomic<uint64_t> late{0};
+            static std::atomic<uint32_t> longest_ms{0};
+            const uint64_t k = ++late;
+            if (inf) {
+                const auto t0 = std::chrono::steady_clock::now();
+                while (r < 0) { kw_block(peek, 16u); r = try_take(); }
+                const uint32_t ms = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + 16u;
+                if (ms > longest_ms.load()) longest_ms.store(ms);
+            }
+            if (k <= 4 || (k & (k - 1)) == 0) {
+                printf("[XAWAIT] an XAudio driver callback waited past 16 ms %llu times (longest %u ms, lr %08X)%s%c", (unsigned long long)k,
+                       longest_ms.load(), (uint32_t)ctx.lr, inf ? "" : "; returned STATUS_TIMEOUT", 10);
+                fflush(stdout);
+            }
         }
         if (objs[0] >= 0x83212790u && objs[0] < 0x832127E0u) { static int n = 0; static uint32_t tos = 0;
             if (r < 0) ++tos; else if (n++ < 60)
@@ -4201,6 +4249,8 @@ PPC_FUNC(__imp__ExCreateThread) {
         uint32_t pcr = g_phys_alloc(0x1000);
         if (pcr) {
             lsw_guest::fill(lsw_host(pcr), 0, 0x1000);
+            {   const uint32_t tid = assign_thread_id(pcr), tid_out = ctx.r5.u32;
+                if (tid && tid_out && kout_ok(tid_out)) PPC_STORE_U32(tid_out, tid); }
             uint8_t cpu_id;
             { std::lock_guard<std::mutex> lk(g_thread_mutex); cpu_id = g_next_cpu_id++; if (g_next_cpu_id > 5) g_next_cpu_id = 1; }
             // Creation flags bits 24-31 = hardware-thread affinity mask (Xenia: lowest set bit is the
@@ -5020,6 +5070,68 @@ static void memscan_poll() {
     }
     fflush(stdout);
 #endif
+}
+// [VSIMEM] (from lotr360-nx source/LSWTCSRuntime/source/kernel_stubs.cpp, LOTR builds 225-226, the stretched triangles).
+// The 360's IM_LOAD copies a shader's microcode into the GPU's instruction memory when the command processor reaches the packet;
+// the draws after it run that copy. LOTR's D3D patches vertex shader slots in place (vfetch strides) once GET has passed the slot's
+// fence, and a draw that inherited the shader across a segment was walked after the re-patch: it ran another stream's stride
+// (LOTR runs 375-376: over-reads in 200 of 6,032 frames, 0 of 6,000 with the copy). LSWTCS_VSIMEM=1 snapshots the VS microcode at
+// each VS IM_LOAD (content-addressed, so the bridge's pointer-keyed memos stay right; never freed, at most 8,192 contents) and
+// gives the draws that copy, as the GPU does; the A/B letter 0 does the same during play. LSWTCS_VSIMEM_COUNT=1 compares every
+// draw's slot bytes with the copy and prints how many differed ([VSIMEM]): whether TCS's D3D re-patches slots at all.
+static std::atomic<int> g_vsimem_ab{0};
+extern "C" void lsw_vsimem_ab_set(int on) { g_vsimem_ab.store(on != 0, std::memory_order_relaxed); }
+static bool vsimem_on() {
+    static const bool env = [] { const char* e = getenv("LSWTCS_VSIMEM"); return e && e[0] == '1'; }();
+    return env || g_vsimem_ab.load(std::memory_order_relaxed) != 0;
+}
+static bool vsimem_count_on() {
+    static const bool env = [] { const char* e = getenv("LSWTCS_VSIMEM_COUNT"); return e && e[0] == '1'; }();
+    return env;
+}
+static std::unordered_map<uint64_t, std::unique_ptr<std::vector<uint32_t>>> g_vsimem_map;
+static const uint32_t* g_vsimem_ptr = nullptr;   // the copy taken at the current VS's IM_LOAD (nullptr: none, read the guest bytes)
+static uint32_t g_vsimem_addr = 0, g_vsimem_n = 0;
+static uint64_t g_vsimem_loads = 0, g_vsimem_refused = 0, g_vsimem_checked = 0, g_vsimem_changed = 0, g_vsimem_fast = 0;
+struct VsimemLast { uint32_t addr, n; const uint32_t* ptr; };
+static VsimemLast g_vsimem_last[512];   // the last copy given at an address (direct-mapped by address; only the walk thread uses it)
+static void vsimem_load(uint32_t gaddr, uint32_t dwords) {
+    g_vsimem_ptr = nullptr; g_vsimem_addr = gaddr; g_vsimem_n = dwords;
+    if (!(vsimem_on() || vsimem_count_on()) || !dwords || dwords >= 0x4000 || gaddr < 0x80000000u || gaddr >= 0xA0000000u) return;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(lsw_host(gaddr));
+    VsimemLast& last = g_vsimem_last[((gaddr >> 2) ^ (gaddr >> 11)) & 511];
+    if (last.addr == gaddr && last.n == dwords && last.ptr && std::memcmp(last.ptr, p, dwords * 4u) == 0) {
+        ++g_vsimem_loads; ++g_vsimem_fast; g_vsimem_ptr = last.ptr; return;
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < dwords; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    h ^= uint64_t(dwords) << 48;
+    ++g_vsimem_loads;
+    auto it = g_vsimem_map.find(h);
+    if (it == g_vsimem_map.end()) {
+        if (g_vsimem_map.size() >= 8192) { ++g_vsimem_refused; return; }
+        it = g_vsimem_map.emplace(h, std::make_unique<std::vector<uint32_t>>(p, p + dwords)).first;
+    } else if (it->second->size() != dwords || std::memcmp(it->second->data(), p, dwords * 4u) != 0) {
+        ++g_vsimem_refused; return;   // a hash collision: read the guest bytes
+    }
+    g_vsimem_ptr = it->second->data();
+    last.addr = gaddr; last.n = dwords; last.ptr = g_vsimem_ptr;
+}
+static const uint32_t* vsimem_ucode_for_draw(uint32_t vs_addr, uint32_t vs_dwords) {
+    const uint32_t* guest = reinterpret_cast<const uint32_t*>(lsw_host(vs_addr));
+    if (!g_vsimem_ptr || g_vsimem_addr != vs_addr || g_vsimem_n != vs_dwords) return guest;
+    if (vsimem_count_on()) {
+        ++g_vsimem_checked;
+        if (std::memcmp(guest, g_vsimem_ptr, vs_dwords * 4u) != 0) ++g_vsimem_changed;
+        if ((g_vsimem_checked % 100000) == 0) {
+            printf("[VSIMEM] %llu draws checked: %llu ran a VS slot whose bytes changed after its IM_LOAD (%s) | %llu VS IM_LOADs copied, "
+                   "%zu contents, %llu refused, %llu matched the address's last copy\n", (unsigned long long)g_vsimem_checked,
+                   (unsigned long long)g_vsimem_changed, vsimem_on() ? "given the IM_LOAD's copy" : "given the slot's bytes now",
+                   (unsigned long long)g_vsimem_loads, g_vsimem_map.size(), (unsigned long long)g_vsimem_refused, (unsigned long long)g_vsimem_fast);
+            fflush(stdout);
+        }
+    }
+    return vsimem_on() ? g_vsimem_ptr : guest;
 }
 static void imlog_vs(const char* kind, uint32_t addr, uint32_t size) {
     imlog_poll();
@@ -6100,7 +6212,7 @@ static bool tile_skip_copy(uint32_t initiator,uint32_t dma_base,uint32_t dma_siz
         LswGpuDraw current{};
         const uint64_t start=gp_now();
         const bool prepared=g_vs_addr>=0x80000000u && g_vs_addr<0xa0000000u && g_vs_size &&
-            lsw_gpu_prepare(g_xe_regs,reinterpret_cast<const uint32_t*>(lsw_host(g_vs_addr)),g_vs_size,
+            lsw_gpu_prepare(g_xe_regs,vsimem_ucode_for_draw(g_vs_addr,g_vs_size),g_vs_size,
                 ps_ok?reinterpret_cast<const uint32_t*>(lsw_host(g_ps_addr)):nullptr,
                 ps_ok?g_ps_size:0,endian,1280,720,&current);
         f.input_check_ns+=gp_now()-start;
@@ -6253,7 +6365,7 @@ static bool gpu_record_draw_impl(uint32_t initiator, uint32_t dma_base, uint32_t
     lsw_deko_capture_read(lsw_host(g_vs_addr),size_t(g_vs_size)*4);
     if(ps_ok)lsw_deko_capture_read(lsw_host(g_ps_addr),size_t(g_ps_size)*4);
 #endif
-    int prepared = lsw_gpu_prepare(g_xe_regs, reinterpret_cast<const uint32_t*>(lsw_host(g_vs_addr)), g_vs_size,
+    int prepared = lsw_gpu_prepare(g_xe_regs, vsimem_ucode_for_draw(g_vs_addr, g_vs_size), g_vs_size,   // [VSIMEM]
                                    ps_ok ? reinterpret_cast<const uint32_t*>(lsw_host(g_ps_addr)) : nullptr,
                                    ps_ok ? g_ps_size : 0, endian, 1280, 720, &d);
     g_gpuprof[GP_PREPARE] += gp_now() - gp0;
@@ -7007,7 +7119,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 { static uint32_t nst = 0; uint32_t start = d2 >> 16;   // DIAG: instruction-memory start offset
                   if (start && nst < 60) { ++nst; printf("[IMSTART] IM_LOAD %s addr=0x%08X start=%u size=%u SQ_PROGRAM_CNTL=%08X SQ_VS_PROGRAM=%08X SQ_PS_PROGRAM=%08X\n",
                       stype ? "PS" : "VS", gaddr, start, ssize, g_xe_regs[0x2180], g_xe_regs[0x21F7], g_xe_regs[0x21F6]); fflush(stdout); } }
-                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD", gaddr, ssize); ucw_add(gaddr, ssize); }
+                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD", gaddr, ssize); ucw_add(gaddr, ssize); vsimem_load(gaddr, ssize); }
                 else            { g_ps_addr = gaddr; g_ps_size = ssize; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
                 // DIAG (LSWTCS_UCODELOG=1; was always on, and its byte-wise hash of every VS load was the
                 // hottest line of the walk): the same VS address loaded with different microcode
@@ -7036,7 +7148,7 @@ static void pm4_extract_ib(uint32_t phys_addr, uint32_t dword_count, int depth) 
                 { static uint32_t nst = 0; uint32_t start = d2 >> 16;   // DIAG: instruction-memory start offset
                   if (start && nst < 60) { ++nst; printf("[IMSTART] IM_LOAD_IMMEDIATE %s start=%u size=%u SQ_VS_PROGRAM=%08X SQ_PS_PROGRAM=%08X\n",
                       stype ? "PS" : "VS", start, ssize, g_xe_regs[0x21F7], g_xe_regs[0x21F6]); fflush(stdout); } }
-                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD_IMM", gaddr, ssize); }
+                if (stype == 0) { g_vs_addr = gaddr; g_vs_size = ssize; imlog_vs("IM_LOAD_IMM", gaddr, ssize); g_vsimem_ptr = nullptr; }
                 else            { g_ps_addr = gaddr; g_ps_size = ssize; if (g_imlog_left > 0) { printf("[IMLOG] IM_LOAD_IMM PS addr=0x%08X size=%u\n", gaddr, ssize); fflush(stdout); } }
             } else if (op == 0x21 && body >= 3) {            // REG_RMW (NOT a draw)
                 // Register read-modify-write. Xenia semantics: reg = rmw_info & 0x1FFF;
@@ -9344,6 +9456,8 @@ struct AudioClient {
     bool                  host_out = false;  // frames go to a host XAudio2 voice (host_audio.cpp)
     std::thread           host_thread;
     uint64_t              calls = 0;
+    std::atomic<uint64_t> submits{0};        // XAudioSubmitRenderDriverFrame calls ([XACREDIT])
+    uint64_t              no_frame = 0;      // callbacks that submitted nothing
 };
 constexpr int kAudioMaxClients = 8;
 AudioClient g_audio_clients[kAudioMaxClients];
@@ -9364,6 +9478,7 @@ static int xaudio_on() { static int v = -1; if (v < 0) { const char* e = getenv(
 static void audio_worker_body(int idx, uint32_t sp, uint32_t pcr, uint32_t toc) {
     AudioClient& c = g_audio_clients[idx];
     g_sched_id = c.sched_id;
+    t_xaudio_worker = true;
     sched_register(c.sched_id);
     PPCFunc* fn = PPC_LOOKUP_FUNC(g_base, c.callback);
     dbg_ram("[XAUDIO] worker %d started: callback=0x%08X arg=0x%08X fn=%p sched=%d\n",
@@ -9382,7 +9497,27 @@ static void audio_worker_body(int idx, uint32_t sp, uint32_t pcr, uint32_t toc) 
             (void)toc;
 #endif
             t.r3.u32 = c.wrapped;
+            const uint64_t submits_before = c.submits.load();
             fn(t, g_base);
+            if (c.submits.load() == submits_before) {
+                // From lotr360-nx kernel_stubs.cpp (LSWTCS_XACREDIT; LOTR console gameplay 6): a callback that submits no frame kept
+                // its credit, so each one left one credit fewer (8 in all); with none left the worker never called back and the sound
+                // stopped for good. The callback used no device slot, so the credit goes back; a short wait off the turn keeps a
+                // callback that returns at once from spinning. Off by default; LSWTCS_XACREDIT=1: on. [XACREDIT] counts them.
+                static const bool give_back_env = [] { const char* e = getenv("LSWTCS_XACREDIT"); return e && e[0] == '1'; }();
+                const bool give_back = give_back_env || g_xaudio_ab.load(std::memory_order_relaxed);
+                const uint64_t k = ++c.no_frame;
+                if (k <= 4 || (k & (k - 1)) == 0) {
+                    printf("[XACREDIT] client %d: %llu callbacks without a frame (of %llu), credits %d, pending %d%s%c", idx, (unsigned long long)k,
+                           (unsigned long long)(c.calls + 1), c.credits.load(), c.pending.load(), give_back ? ", credit returned" : "", 10);
+                    fflush(stdout);
+                }
+                if (give_back) {
+                    c.credits++;
+                    GilYield y;
+                    WaitForSingleObject(c.wake, 2);
+                }
+            }
             if ((++c.calls % 2000) == 1)
                 dbg_ram("[XAUDIO] client %d callback #%llu (pending=%d)\n", idx,
                         (unsigned long long)c.calls, c.pending.load());
@@ -9433,6 +9568,7 @@ PPC_FUNC(__imp__XAudioRegisterRenderDriverClient) {
     uint32_t pcr = g_phys_alloc(0x1000);
     if (pcr) {
         lsw_guest::fill(lsw_host(pcr), 0, 0x1000);
+        assign_thread_id(pcr);   // XAudio's render-driver client thread: its own id (assign_thread_id)
         PPC_STORE_U8(pcr + 268, 0);
         PPC_STORE_U32(pcr + 256, pcr + 0x200);
         PPC_STORE_U32(pcr + 0x200 + 88, (uint32_t)(lswtcs_now_ms() * 10000ULL));
@@ -9461,6 +9597,7 @@ PPC_FUNC(__imp__XAudioSubmitRenderDriverFrame) {
         AudioClient& c = g_audio_clients[h & 0xFFFFu];
         if (c.in_use) {
             c.pending++;
+            c.submits++;
             uint32_t s = ctx.r4.u32;
             if (c.host_out && s >= 0x10000u && s < 0xFFFF0000u) host_audio_submit(h & 0xFFFFu, lsw_host(s));
             else if (c.host_out) audio_frame_played(h & 0xFFFFu);   // bad pointer: keep the credit chain alive
@@ -9497,10 +9634,20 @@ static int xma_on() {
 // Called from the game's XMA init (sub_827DBCD8, ppc_recomp.492.cpp) right before it reads the
 // ContextArrayAddress register and caches it (used to compute every context's hardware index).
 extern "C" void lswtcs_xma_boot() { xma_on(); }
+// [XMACOUNT] (as LOTR's census of run 224, lotr360-nx kernel_stubs.cpp): contexts created and released so far, at powers of two and
+// every 256. A gap that only grows is a voice leak (LOTR: every thread id 0, DestroyVoice a no-op; see assign_thread_id).
+static std::atomic<uint32_t> g_xma_created{0}, g_xma_released{0};
+static void xma_count_line(uint32_t k) {
+    if (k > 4 && (k & (k - 1)) != 0 && (k % 256) != 0) return;
+    printf("[XMACOUNT] XMA contexts created %u, released %u, live %d%c", g_xma_created.load(), g_xma_released.load(),
+           int(g_xma_created.load() - g_xma_released.load()), 10);
+    fflush(stdout);
+}
 PPC_FUNC(__imp__XMACreateContext) {
     PPC_FUNC_PROLOGUE();
     static int n = 0;
     uint32_t out = ctx.r3.u32, c = xma_on() ? lswtcs_xma_alloc() : 0;
+    if (c) xma_count_line(++g_xma_created);
     if (++n <= 16) dbg_ram("[XMA] XMACreateContext #%d out=0x%08X -> ctx 0x%08X lr=0x%08X\n", n, out, c, (uint32_t)ctx.lr);
     if (!xma_on()) { ctx.r3.u32 = 0; return; }
     if (out) PPC_STORE_U32(out, c);
@@ -9510,7 +9657,7 @@ PPC_FUNC(__imp__XMAReleaseContext) {
     PPC_FUNC_PROLOGUE();
     static int n = 0;
     if (++n <= 16) dbg_ram("[XMA] XMAReleaseContext #%d ctx=0x%08X lr=0x%08X\n", n, ctx.r3.u32, (uint32_t)ctx.lr);
-    if (xma_on()) lswtcs_xma_release(ctx.r3.u32);
+    if (xma_on()) { lswtcs_xma_release(ctx.r3.u32); if (ctx.r3.u32) xma_count_line(++g_xma_released); }
     ctx.r3.u32 = 0;
 }
 PPC_FUNC(__imp__KeBugCheck) { PPC_FUNC_PROLOGUE(); ctx.r3.u32 = 0; }

@@ -637,8 +637,33 @@ const HostTex* resolved_view(uint32_t base, Resolved& src, uint32_t w, uint32_t 
     }
     return &v.t;
 }
+// From lotr360-nx source/switch/source/gl_rt.inc (LOTR build 228, the black objects): a resolve writes only uncompressed formats,
+// so a block-compressed fetch (DXT1, DXT2_3, DXT4_5, DXN, their _AS_16_16_16_16 forms, DXT3A, DXT5A, CTX1) never reads resolved
+// data. tfmt_bpp's 4 bytes a pixel made LOTR's 2048x2048 DXT1 texture (2 MB) span 16 MB, so a 1280x720 resolve inside that span
+// counted as one of its rows: the texture became a composed target, black but for that resolve. LSWTCS_TEXSRC_BC=1: the old rule.
+// [TEXSRCBC] (capture frames only) names the fetches the old rule would have replaced.
+bool tfmt_block_compressed(uint32_t tfmt) {
+    switch (tfmt) { case 18: case 19: case 20: case 49: case 51: case 52: case 53: case 58: case 59: case 60: case 61: return true; default: return false; }
+}
+extern bool g_capture_frame;
+uint32_t g_texsrc_bc_shown = 0;
 // *swap (optional): the source's resolve had copy_dest_swap (for a stitched source: its first piece).
 bool texture_source(uint32_t base, uint32_t tfmt, uint32_t w, uint32_t h, const HostTex*& out, bool* swap = nullptr) {
+    static const bool bc_old = env_on("LSWTCS_TEXSRC_BC", false);
+    if (!bc_old && tfmt_block_compressed(tfmt)) {
+        if (g_capture_frame && g_texsrc_bc_shown < 16) {   // capture frames: the first few the old rule would have replaced
+            const uint64_t row = uint64_t((w + 31) & ~31u) * 4u, end = uint64_t(base) + row * ((h + 31) & ~31u);
+            for (const auto& kv : g_resolved)
+                if (kv.first >= base && kv.first < end && (kv.first - base) % row == 0 && kv.second.t.tex && !kv.second.composite) {
+                    ++g_texsrc_bc_shown;
+                    printf("[TEXSRCBC] fetch fmt %u %ux%u at %08X read from memory; the old rule took the resolve at %08X (%ux%u) as part of it\n",
+                           tfmt, w, h, base, kv.first, kv.second.t.w, kv.second.t.h);
+                    fflush(stdout);
+                    break;
+                }
+        }
+        return false;
+    }
     auto ex = g_resolved.find(base);
     if (ex != g_resolved.end()) note_dest_used(base);
     if (ex != g_resolved.end() && (!ex->second.t.tex || ex->second.composite)) ex = g_resolved.end();

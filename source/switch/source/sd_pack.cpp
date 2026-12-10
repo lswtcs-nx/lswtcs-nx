@@ -31,7 +31,7 @@
 // Record: magic "LSWK", key length, stored size, raw size, CRC-32 of the stored bytes (5 x u32), then the key, then the bytes
 // (zlib when stored < raw, else raw). The CRC is checked on every read; a bad record reads as a miss.
 //
-// LSWTCS_SDPACK: 0 files as before (packs still read; the TCS default), 1 on. LSWTCS_SDPACK_AB=seconds (with LSWTCS_SDPACK=1): in-session A/B, new entries going
+// LSWTCS_SDPACK: 0 files as before (packs still read), 1 on (the TCS default from log146). LSWTCS_SDPACK_AB=seconds (with LSWTCS_SDPACK=1): in-session A/B, new entries going
 // to the packs in phase A and to files in phase B (both read either way); each phase's end prints [SDPACK] with what was written
 // each way and the GPU submits of 100 ms+ (bo_check.cpp's counters).
 #include <switch.h>
@@ -60,7 +60,7 @@ inline uint64_t now_ns() { return armTicksToNs(armGetSystemTick()); }
 
 int env_int(const char* name, int def) { const char* e = getenv(name); return e && *e ? atoi(e) : def; }
 // Read on first use: env.txt is applied after static initialisation.
-int sdpack_mode() { static const int v = env_int("LSWTCS_SDPACK", 0); return v; }   // LOTR build 271: on by default (console 270p); TCS: off until its console measures it (LSWTCS_SDPACK=1 or LSWTCS_SDPACK_AB)
+int sdpack_mode() { static const int v = env_int("LSWTCS_SDPACK", 1); return v; }   // TCS: on from log146 (runs 134-135: stuck submits 0 s in 6 pack phases, 0-2.6 s in 5 file phases); LSWTCS_SDPACK=0 files
 // Build 273: on by default (console 272p: the boot reader 89 s from 3,188 old files, 2.8 s from the pack; 269p 109 s from files).
 // The first launch over old files pays the writes once (272p launch 1: frame 300 at 93 s). LSWTCS_SDPACK_MIGRATE=0 turns it off.
 bool sdpack_migrate() { static const bool v = env_int("LSWTCS_SDPACK_MIGRATE", 1) != 0; return v; }

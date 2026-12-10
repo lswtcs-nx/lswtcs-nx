@@ -5849,3 +5849,22 @@ second files phase. Two phases a side give no interval.
 `MAPXSHNLUBIkhwregdqny!ax` in `player.env`, `emulator.env` and `hardware-ab.env`; `LSWTCS_WRITEBATCH=0` turns batching off.
 The packs stay off; the next session measures them again with 1-minute phases (`LSWTCS_SDPACK_AB=60`) and keeps the base
 without `x` as a state, for audio in the 300-1300 band.
+
+## Run 135: log145, packs in 1-minute phases and x again (handheld, new player, 10 December 2026)
+
+One session (`run135-log145`), handheld, 7.2 min (13 were asked), `LSWTCS_NEWPLAYER=1`, `LSWTCS_SDPACK_AB=60`, states with and
+without `x`. No crash. Two slow GPU submits: 176 and 2,048 ms, both in a files phase.
+
+**Shader-cache packs** (4 pack phases, 3 files phases):
+- Stuck GPU submits (100 ms+): 0 in every pack phase; 0.18, 2.05 and 0 s in the files phases.
+- Card time: 412 entries in 2.6 s packed (~6 ms each) against 279 in 70 s as files (~250 ms each, longest 5.8 s).
+- With run 134: 6 pack phases all at 0 s against 5 files phases at 0, 2.55, 0.18, 2.05 and 0 s. All six pack phases at 0 by
+  chance has probability 28/462 (0.06), so the difference clears the 90 % rule, narrowly. The first pack phase of each session
+  held the boot's compile burst, which works against the packs.
+
+**State `x`:** this run, 1300+ draws -5.5 % (90 % -12.7 to +3.1) and 300-1300 +6.5 % (-2.4 to +16.0), neither shown. Both runs
+together, by visit: 1300+ +7.0 % (-1.4 to +18.4), 300-1300 -4.6 % (-17.4 to +8.9): not shown. Audio silence did not differ in either.
+
+**log146:** the packs on by default (`LSWTCS_SDPACK=0` writes files; existing packs are still read). With the real caches, the first
+launch packs the saved programs and Mesa's entries as it reads them (`LSWTCS_SDPACK_MIGRATE`); later launches read the packs.
+`x` leaves the built-in settings (it was there in log145 only) and stays a letter in `hardware-ab.env`.

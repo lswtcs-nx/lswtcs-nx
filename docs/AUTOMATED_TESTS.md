@@ -66,8 +66,9 @@ its attract movie, which hangs in the emulator. The run is already headless (`--
 **A player's first session (`--cold`):** `emu_run.py --cold-caches` sets the port's shader caches on the emulated card
 aside for the run (`glprogs2`: saved programs, their `pack.bin` when `LSWTCS_GLPROGPACK=1`, and translations; `mesacache`: Mesa's) and puts
 them back after it.
-`--cold` does not know the log144 packs (`glprogs2/progs.pack`, `mesacache/lsw_glsl.pack`, written with `LSWTCS_SDPACK=1`): move
-them off the emulated card after such a run, or later runs read them. `--env LSWTCS_NEWPLAYER=1` is the other way to a first
+`--cold` does not know the shader-cache packs (`glprogs2/progs.pack`, `mesacache/lsw_glsl.pack`, on by default from log146):
+move them aside too for a cold run. The emulated card holds them since log146's first run (1,091 programs read from the pack
+in 979 ms at the next boot, against 5,270 ms from the files). `--env LSWTCS_NEWPLAYER=1` is the other way to a first
 session: everything goes to `sdmc:/lswtcs/newplayer`, which can be deleted after the run.
 Cold baselines are kept apart (`quick-cold-<name>.json`). The report adds a stutter line: play frames over 100 ms, time
 frames were held for programs, translations by kind and the render thread's wait for them.

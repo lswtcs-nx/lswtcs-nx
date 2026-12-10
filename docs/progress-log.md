@@ -5468,7 +5468,7 @@ with the normal `env.txt` (one state). No dedicated test needed.
 
 ## log140: three cuts from the LEGO LOTR port (A/B states `!`, `a`, `s`)
 
-The maintainer asked (6 December, through the LOTR session) to bring over the techniques the LOTR port (`lotr360-nx`, which copied this
+Requested (6 December, through the LOTR session): bring over the techniques the LOTR port (`lotr360-nx`, which copied this
 runtime) measured on its console, and anything else with a gain here. The LOTR repository was only read; each piece copied says
 where it came from. LOTR's console results: build 229/230 `!` main-thread CPU -4.0 to -4.6 % (its gameplay 21); build 231 record
 fill and constant path together sched 1 ~-10 % and sched 7 ~-6 % CPU, frames/s +3.0 % (its gameplay 23). Here they are A/B letters
@@ -5534,7 +5534,7 @@ changes), no crash, `[PACKCHECK]` 2,000,000 packs compared with 0 different, `[F
 per replay are +5 % against the baseline, as in a run of the log139 build the same night (+5.0 / +8.1 %), so that is the baseline,
 not this change. The emulator's timings say nothing about the console.
 
-**Compile jobs (the maintainer's request of 20 November):** the full rebuild (633 game units) took 21 minutes with `--parallel 3`, and
+**Compile jobs (requested 20 November):** the full rebuild (633 game units) took 21 minutes with `--parallel 3`, and
 free memory fell to 270 MB at its lowest (of 15 GB). That is below the 1.5 GB margin, so the rule stays at two jobs; four were not
 tried.
 

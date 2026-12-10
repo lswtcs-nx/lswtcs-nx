@@ -5823,3 +5823,29 @@ new-player mode with the SD A/B, states with `x0` and thread ids on (02-01; its 
 `LSWTCS_NEWPLAYER=1`: states with and without `x` every 6 s, `LSWTCS_SDPACK_AB=120` and `LSWTCS_WRITEAB=1` (a 2x2 every 4
 minutes), `LSWTCS_SDIO=1`. Read: `[SDPACK]`/`[SDIO]` stuck submits and card time by phase and minute; `x` by audio silence,
 buffer empties and FPS. Each goes into the default only if its 90 % interval clears 0.
+
+## Run 134: log144's LOTR fixes on the console (handheld, new player, 10 December 2026)
+
+One session (`run134-log144`), handheld, 8.8 min (13 were asked), `LSWTCS_NEWPLAYER=1`: shader caches started empty, so the
+session wrote new entries as a first session does. No crash. Two slow GPU submits of ~1.5 s each.
+
+**State `x`** (XAudio's driver wait without a timeout, credit given back; `ab_factorial.py`, 44 visits a state):
+- FPS at 1300+ draws 37.4 against 35.7 (+4.8 %, 90 % +1.1 to +9.1; load-matched +4.2 %, +1.2 to +8.1): shown. The turn
+  switched 1.01 M against 1.11 M times (a likely reason, not traced: the XAudio worker blocks instead of polling every 16 ms).
+- 300-1300 draws: -8.6 % (-16.1 to +2.9), 12 visits: not shown.
+- Audio silence 302 against 256 ms a minute (bootstrap over visits, -197 to +294): not shown.
+- `[XACREDIT]` never fired (no callback went without a frame). `[XMACOUNT]`: 11,812 XMA contexts created, 36-39 live.
+  Without `x`, `[XAWAIT]` answered `STATUS_TIMEOUT` 256+ times (longest wait 297 ms).
+
+**Batched writes** (`LSWTCS_WRITEAB=1`, by minute; `[SDIO]`): the log writer's card time 0.41, 0.40, 0.40, 0.49 s in the
+batched minutes against 4.98, 4.54, 5.15, 7.41 s in the minutes as before. Hitch time outside shader holds per pair of
+minutes (as before minus batched): +0.3, -0.05, +0.2, +3.0 s, loads dominating: not shown.
+
+**Shader-cache packs** (`LSWTCS_SDPACK_AB=120`, 2 phases each): written to the card 503 entries in 3.7 s packed (7 ms an entry)
+against 136 entries in 29.5 s as files (~220 ms each, longest 1.6 s). Stuck GPU submits 0 in the pack phases, 2 (2.6 s) in the
+second files phase. Two phases a side give no interval.
+
+**log145:** `x` (shown FPS gain, no shown audio loss) and batched writes (the card time, 4 of 4 minutes) join the default:
+`MAPXSHNLUBIkhwregdqny!ax` in `player.env`, `emulator.env` and `hardware-ab.env`; `LSWTCS_WRITEBATCH=0` turns batching off.
+The packs stay off; the next session measures them again with 1-minute phases (`LSWTCS_SDPACK_AB=60`) and keeps the base
+without `x` as a state, for audio in the 300-1300 band.

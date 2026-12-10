@@ -1,6 +1,6 @@
 // Copied from lotr360-nx source/switch/source/sd_io.cpp (LOTR builds 272-274) on 10 December 2026; LOTR's comments kept.
 // In TCS: LSWTCS_SDIO (census, off), LSWTCS_NVC0BUF (256 KB buffer for lsw_nvc0.bin, off), LSWTCS_WRITEBATCH (our small
-// writes batched, off; LSWTCS_WRITEAB=1 = A/B by minute; all three off until the TCS console measures them). TCS's own evidence: slow GPU submits in 42 of 43 archived handheld
+// writes batched, on from log145 (run 134); LSWTCS_WRITEAB=1 = A/B by minute). TCS's own evidence: slow GPU submits in 42 of 43 archived handheld
 // sessions (run 131), the title menu's stall left as a known issue (run 133).
 // Build 272: a census of the SD card traffic, per thread and minute (LSWTCS_SDIO=1, off by default).
 //
@@ -166,11 +166,12 @@ void lsw_sdio_env_ready() {
     const char* wa = getenv("LSWTCS_WRITEAB");
     // Build 274: batched by default (console 273p, A/B by minute: hitch time 1.4 against 13.7 s a minute, 90 % +4.5 .. +20.2;
     // card write time 3.6 against 70.6 s). LSWTCS_WRITEBATCH=0 turns it off; LSWTCS_WRITEAB=1 keeps the A/B.
-    // TCS: off by default until its console measures it; LSWTCS_WRITEBATCH=1 on, LSWTCS_WRITEAB=1 the A/B.
-    const int mode = (wa && wa[0] == '1') ? 2 : (wb && wb[0] == '1') ? 1 : 0;
+    // TCS: on by default from log145 (run 134, handheld, by minute: the log writer's card time 0.40-0.49 s a batched minute
+    // against 4.5-7.4 s a minute as before, 4 of 4 pairs; hitch time per pair not shown). LSWTCS_WRITEBATCH=0 turns it off.
+    const int mode = (wa && wa[0] == '1') ? 2 : (wb && wb[0] == '0') ? 0 : 1;
     g_batch_mode.store(mode, std::memory_order_relaxed);
     g_batched_now.store(mode != 0, std::memory_order_relaxed);
-    if (mode) printf("[WRITEBATCH] %s (LSWTCS_%s)\n", mode == 2 ? "A/B by minute: A batched (even minutes), B as before" : "on: our small writes batched (LSWTCS_WRITEBATCH=1)",
+    if (mode) printf("[WRITEBATCH] %s (LSWTCS_%s)\n", mode == 2 ? "A/B by minute: A batched (even minutes), B as before" : "on: our small writes batched (default; LSWTCS_WRITEBATCH=0 for off)",
                      mode == 2 ? "WRITEAB" : "WRITEBATCH");
 }
 

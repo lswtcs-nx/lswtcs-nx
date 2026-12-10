@@ -5889,3 +5889,22 @@ ms/KB in 15 launches of runs 129-133 without it (9.7 MB in ~1.95 s). No overlap.
 -7.0 % (shown): no consistent gain. It stays an unused letter.
 
 **log147:** the read buffer on by default (`LSWTCS_NVC0BUF=0` turns it off); `hardware-ab.env` back to the base state alone.
+
+## log148: GPU cuts that keep the picture (A/B states `b`, `m`)
+
+A survey of handheld GPU time (runs 134-135, 404 frames of 1300+ draws, `[GLGPU]` medians) gave 23.5 ms a frame: plain draws
+8.5, quads 4.8 (155), rects 4.7 (13: clears and full-screen passes), resolves 2.9 (30), present 1.1, points 0.6. Costliest
+programs: PS `CEF661992D489E4B` (world) 3.2 ms, PS `EB7221B1AAA62B09` (a full-screen post pass, 815 lines with a control-flow
+loop, one draw) 2.1 ms, PS `EDC7892A1E6561C2` 1.7 ms, PS `A2D183873C322D09` (post pass, one draw) 1.5 ms. Earlier runs had
+already shown the time is inside the pixel shaders (run 56) and that a full-target clear costs the same drawn or cleared (LOTR).
+Resolution and clocks are left out: they change the picture or overclock.
+
+- **State `b`:** the present blit with `GL_NEAREST`. It is 1:1 (flipped only), so the pixels are the same.
+- **State `m`** (`fcspec_ps`): the float constants of the two post passes written into the shader as literals (exact bits through
+  `uintBitsToFloat`), so the compiler folds them. Only constant indices; the UBO stays bound. A constant that changed 4 times
+  between draws is left out: in the first emulator run one shader's block changed every frame and half its draws fell back.
+  After that change every draw of both shaders used a variant (7 variants in the quick route).
+- **Dropped before building:** skipping the per-frame copy into `g_last_good`. That copy runs only with `LSWTCS_GLWAIT=0`, and the
+  default waits for programs instead of holding frames, so there is nothing to cut.
+- **Emulator (quick route, `b` and `m` on):** same game, no shader failed.
+- **`hardware-ab.env`:** base, `b`, `m`, `bm`, 6 s each.

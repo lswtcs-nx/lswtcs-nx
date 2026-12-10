@@ -1847,9 +1847,101 @@ const LswGlShader* epilogue_ps(const LswGlShader* ps, uint32_t flags, uint32_t a
     }
     return (variants[key] = std::move(v)).get();
 }
+// A/B state m (log148): the float constants of chosen full-screen pixel shaders written into the shader as literals, so the compiler
+// folds them. Runs 134-135 (handheld, 404 frames of 1300+ draws): two post passes of one draw each, PS EB7221B1AAA62B09 (815 lines, a
+// control-flow loop) and PS A2D183873C322D09, took 2.1 and 1.5 ms of the 23.5 ms GPU frame. Only constant indices are replaced, with the
+// exact bits (uintBitsToFloat), and the UBO stays bound for relative reads and for the constants left out. A constant that has changed
+// between two draws of the shader 4 times is left out from then on (emulator run of log148: one of the two shaders gets new values every
+// frame). One variant per set of the remaining values, at most 16 per shader; variants build in the background like the epilogue ones,
+// and the draw uses the shader as before until its variant is ready. LSWTCS_FCSPEC_PS=<hex key>,... adds pixel shaders ([GLGPU] keys).
+bool g_fcspec_ab = false, g_fcspec_last_ok = false;
+uint64_t g_fcspec_drawn = 0, g_fcspec_used = 0, g_fcspec_capped = 0, g_fcspec_variants = 0;
+bool fcspec_target(uint64_t ps_key) {
+    static const std::vector<uint64_t> keys = [] {
+        std::vector<uint64_t> k{0xEB7221B1AAA62B09ull, 0xA2D183873C322D09ull};
+        if (const char* e = getenv("LSWTCS_FCSPEC_PS"))
+            for (const char* at = e; *at;) {
+                char* end = nullptr;
+                const unsigned long long v = strtoull(at, &end, 16);
+                if (end == at) break;
+                k.push_back(uint64_t(v));
+                at = *end ? end + 1 : end;
+            }
+        return k;
+    }();
+    return std::find(keys.begin(), keys.end(), ps_key) != keys.end();
+}
+const LswGlShader* fcspec_ps(const LswGlShader* ps, const uint8_t* fc, uint32_t bytes) {
+    constexpr uint8_t kMoving = 4;
+    struct Entry { std::string last; std::vector<uint8_t> changes; std::unordered_map<std::string, std::unique_ptr<LswGlShader>> v; bool capped = false; };
+    static std::unordered_map<const LswGlShader*, Entry> by_ps;
+    Entry& e = by_ps[ps];
+    const uint32_t n4 = bytes / 16;
+    if (e.changes.size() < n4) e.changes.resize(n4, 0);
+    if (!e.last.empty())
+        for (uint32_t i = 0; i < n4; ++i)
+            if (e.changes[i] < 255 && (e.last.size() < size_t(i + 1) * 16 || memcmp(e.last.data() + size_t(i) * 16, fc + size_t(i) * 16, 16) != 0)) ++e.changes[i];
+    e.last.assign(reinterpret_cast<const char*>(fc), bytes);
+    std::string key;   // per constant: left out (0) or literal (1) and its 16 bytes
+    key.reserve(size_t(n4) * 17);
+    for (uint32_t i = 0; i < n4; ++i) {
+        const bool lit = e.changes[i] < kMoving;
+        key.push_back(lit ? 1 : 0);
+        if (lit) key.append(reinterpret_cast<const char*>(fc + size_t(i) * 16), 16);
+    }
+    auto it = e.v.find(key);
+    if (it != e.v.end()) return it->second.get();
+    if (e.v.size() >= 16) {
+        if (!e.capped) { e.capped = true; ++g_fcspec_capped; }
+        return nullptr;
+    }
+    static const std::string kName = "xe_uniform_float_constants.float_constants[";
+    const std::string& src = ps->glsl;
+    std::string g;
+    g.reserve(src.size() + 4096);
+    size_t at = 0, n = 0;
+    for (;;) {
+        const size_t hit = src.find(kName, at);
+        if (hit == std::string::npos) { g.append(src, at, std::string::npos); break; }
+        size_t q = hit + kName.size();
+        uint32_t idx = 0, digits = 0;
+        while (q < src.size() && src[q] >= '0' && src[q] <= '9' && digits < 4) { idx = idx * 10 + uint32_t(src[q] - '0'); ++q; ++digits; }
+        if (digits && q < src.size() && src[q] == ']' && idx < n4 && e.changes[idx] < kMoving) {
+            uint32_t w[4];
+            memcpy(w, fc + size_t(idx) * 16, 16);
+            char lit[112];
+            snprintf(lit, sizeof lit, "uintBitsToFloat(uvec4(0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu))", w[0], w[1], w[2], w[3]);
+            g.append(src, at, hit - at);
+            g += lit;
+            at = q + 1;
+            ++n;
+        } else {
+            g.append(src, at, q - at);
+            at = q;
+        }
+    }
+    std::unique_ptr<LswGlShader> v;
+    if (n) {
+        v = std::make_unique<LswGlShader>(*ps);
+        v->gl = 0;
+        v->key = ps->key ^ mix64(0xFC5E000ull ^ uint64_t(std::hash<std::string>{}(key)));
+        v->glsl = std::move(g);
+        ++g_fcspec_variants;
+    }
+    return (e.v[key] = std::move(v)).get();
+}
 GLuint program_epilogue(const LswGlShader* vs, const LswGlShader* ps, const LswGlShader* gs, GLuint prog, uint32_t flags, uint32_t a2m,
-                        uint32_t bias_one, uint64_t dbits) {
+                        uint32_t bias_one, uint64_t dbits, const uint8_t* fc = nullptr, uint32_t fc_bytes = 0) {
     const LswGlShader* e = epilogue_ps(ps, flags, a2m, bias_one, dbits);
+    g_fcspec_last_ok = false;
+    const LswGlShader* fcv = fc ? fcspec_ps(e ? e : ps, fc, fc_bytes) : nullptr;
+    if (fcv) {   // state m: draw with the literal variant once it is built, else with the epilogue variant as before
+        const size_t waits = g_frame_wait.size();
+        const uint32_t pending = g_prog_pending_draws;
+        const GLuint p = program(vs, fcv, gs);
+        if (p) { g_fcspec_last_ok = true; return p; }
+        g_frame_wait.resize(waits); g_prog_pending_draws = pending;
+    }
     if (!e) return prog;
     const size_t waits = g_frame_wait.size();
     const uint32_t pending = g_prog_pending_draws;
@@ -3109,6 +3201,9 @@ void dump_capture_glsl(const LswGlShader* s) {
 // What present_frame shows: a resolve target / render target (top-down rows) or the scene FBO.
 struct PresentSrc { GLuint fbo = 0; uint32_t w = kSceneW, h = kSceneH; };
 HostTex g_last_good;          // last complete frame (shown while a frame is held for compiling programs)
+// A/B state b (log148): the present blit with GL_NEAREST. It is 1:1 (only flipped), so linear filtering samples texel centres and
+// gives the same pixels.
+bool g_present_nearest = false;
 uint64_t g_frames_held = 0;
 uint64_t g_stall_replay = 0;  // DIAG (LSWTCS_STALLSHOTS): last replay that took 1 s or more
 
@@ -3809,6 +3904,11 @@ void ab_cycle_tick() {
             printf("[PREPASS] state %s: draws that could take a depth pre-pass %llu, drawn with it %llu\n", g_ab_state.c_str(),
                    (unsigned long long)(g_prepass_eligible - l_pe), (unsigned long long)(g_prepass_used - l_pu));
             l_pe = g_prepass_eligible; l_pu = g_prepass_used;
+            static uint64_t l_fd = 0, l_fu = 0;
+            printf("[FCSPEC] state %s: draws of the chosen post passes %llu, drawn with literal constants %llu (variants %llu, shaders past 16: %llu)\n",
+                   g_ab_state.c_str(), (unsigned long long)(g_fcspec_drawn - l_fd), (unsigned long long)(g_fcspec_used - l_fu),
+                   (unsigned long long)g_fcspec_variants, (unsigned long long)g_fcspec_capped);
+            l_fd = g_fcspec_drawn; l_fu = g_fcspec_used;
         }
         {
             char hb[400]; int hk = snprintf(hb, sizeof hb, "[EARLYZ] draws with the alpha-test code so far, by alpha function 0-7 (7 always), without / with alpha to coverage:");
@@ -3902,6 +4002,8 @@ void ab_cycle_tick() {
     g_polyofs_on = has('O');
     g_handover_ab = has('o');   // o (log123): resolve hand-over instead of the copy (gl_rt.inc resolve_hand_over)
     lsw_vsimem_ab_set(has('0'));   // 0 (from LOTR build 225): draws run the VS microcode copied at its IM_LOAD, as the GPU does (LSWTCS_VSIMEM=1)
+    g_present_nearest = has('b');   // b (log148): the 1:1 present blit with GL_NEAREST
+    g_fcspec_ab = has('m');   // m (log148): float constants of the chosen post passes as literals (fcspec_ps)
     lsw_xaudio_ab_set(has('x'));   // x (from LOTR): XAudio's driver wait without a timeout and its credit given back (LSWTCS_XAWAITINF, LSWTCS_XACREDIT)
     g_sc.key_valid = false;
     stitch_set(has('S'));
@@ -4679,7 +4781,11 @@ PresentSrc replay() {
                 if (g_epi_ext) for (int i = 0; i < 4; ++i) bias_one |= uint32_t(sys[48 + i] == 0x3F800000u) << i;
                 const uint64_t dbits = g_epi_derived && r.cb_derived_off
                     ? epi_derived_bits(ps, reinterpret_cast<const float*>(f.arena.data() + r.cb_derived_off)) : 0;
-                const GLuint p = program_epilogue(vs, ps, gs_eff, prog, sys[0], sys[44], bias_one, dbits);
+                const bool fct = g_fcspec_ab && r.cb_psf_size && fcspec_target(r.ps_key);   // state m (fcspec_ps)
+                const GLuint p = program_epilogue(vs, ps, gs_eff, prog, sys[0], sys[44], bias_one, dbits,
+                                                  fct ? reinterpret_cast<const uint8_t*>(f.arena.data()) + r.cb_psf_off : nullptr,
+                                                  fct ? std::min<uint32_t>(r.cb_psf_size, 512u * 16) : 0);
+                if (fct) { ++g_fcspec_drawn; if (g_fcspec_last_ok) ++g_fcspec_used; }
                 ++g_epi_drawn;
                 if (p != prog) ++g_epi_used;
                 prog = p;
@@ -5534,7 +5640,7 @@ void present_frame(const PresentSrc& src) {
     }
     // Source rows are top-down; the window's are bottom-up.
     glBlitFramebuffer(0, 0, GLint(src.w), GLint(src.h), 0, kSceneH, GLint(src.w), GLint(kSceneH - src.h),
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                      GL_COLOR_BUFFER_BIT, g_present_nearest ? GL_NEAREST : GL_LINEAR);   // state b: 1:1, the same pixels
     glBindFramebuffer(GL_FRAMEBUFFER, g_scene_fbo);
     glEnable(GL_SCISSOR_TEST);
 }

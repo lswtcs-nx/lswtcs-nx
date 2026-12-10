@@ -5908,3 +5908,23 @@ Resolution and clocks are left out: they change the picture or overclock.
   default waits for programs instead of holding frames, so there is nothing to cut.
 - **Emulator (quick route, `b` and `m` on):** same game, no shader failed.
 - **`hardware-ab.env`:** base, `b`, `m`, `bm`, 6 s each.
+
+## Run 137: log148 on the console (handheld, 10 December 2026)
+
+One session (`run137-log148`), handheld (GPU 460.8, memory 1331.2 MHz), 8.1 min, no crash. Four states 6 s each: base, `b`,
+`m`, `bm`. 36 visits of 1300+ draws (211 s). `[FCSPEC]`: every draw of the two post passes used a literal variant (11 variants,
+none past the cap).
+
+| `[GLGPU]`, heavy frames, median | base | `b` | `m` | `bm` |
+| --- | --- | --- | --- | --- |
+| present | 1.12 ms | 1.12 | 1.12 | 1.12 |
+| PS `EB7221B1AAA62B09` | 2.11 ms | 2.10 | 2.06 | 2.06 |
+| PS `A2D183873C322D09` | 1.53 ms | 1.52 | 1.52 | 1.52 |
+| GPU ms per 1000 draws | 15.7 | 15.7 | 15.7 | 15.9 |
+
+- **FPS, 1300+ draws:** `b` +0.3 % (90 % -2.5 to +3.4), `m` +0.6 % (-2.2 to +3.7). Load-matched: `b` +0.5 %, `m` -0.1 %.
+- **Reading:** the present blit costs the same with either filter, and folding the constants takes 0.05 ms from a 2.1 ms pass:
+  those passes are bound by texture reads and memory, not arithmetic. Neither joins the default; both stay as unused letters.
+- **The GPU survey ends here.** In handheld, what is left of the GPU frame is the game's own pixel shading (run 56), full-target
+  clears and copies that cost the same however they are issued, and resolution, which is not changed.
+- A capture (replay 17393, base state) shows a normal picture.

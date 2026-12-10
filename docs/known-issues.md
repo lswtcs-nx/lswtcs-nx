@@ -74,6 +74,10 @@ programs). Since log122 (v0.4.0) the file is tied to the translator's sources, n
 changes the translator translates again, about 21 ms a program, mostly in SPIRV-Cross and the
 GLSL clean-up. Open: one 1.6 s wait in Mesa at the hub's first frame in run 116, seen once.
 
+Since log146 the saved programs are read from one file (`glprogs2/progs.pack`): run 136 queued 2,112 in 2.1 s against
+48.1 s from the loose files, and new entries cost about 7 ms of card time instead of 220 ms. The first launch of such a build
+packs the existing files once (about a minute of background card writes).
+
 Since log116 (release v0.3.0), nouveau's own translation of each shader stage is kept in `sdmc:/lswtcs/mesacache/lsw_nvc0.bin`, across
 builds of the port. Run 119's second session loaded 1348 of them: programs built in 28 ms of worker time instead of
 170-240, the saved list was done 36 s after boot, and frames held for programs fell from 0.9-2.6 s to 0.1 s. The session

@@ -170,10 +170,18 @@ in [docs/progress-log.md](docs/progress-log.md).
 - Those nvc0 translations are also kept on the SD card (`sdmc:/lswtcs/mesacache/lsw_nvc0.bin`, since v0.3.0), so from
   the second session a program builds in about 28 ms instead of 170-240 ms, and area entries no longer wait for
   shaders. The file outlives app updates; the first ones loaded each session are checked against a fresh compile.
+- Since log146 the saved programs and Mesa's shader cache each live in one file that only grows
+  (`glprogs2/progs.pack`, `mesacache/lsw_glsl.pack`) instead of thousands of small files: the boot reads its saved
+  programs in about 2 s instead of 48 s, and writing a new entry costs about 7 ms of card time instead of 220 ms, during
+  which GPU submits stalled. The first launch of log146 or later packs the existing files once, in the background.
+- `lsw_nvc0.bin` is read through a 256 KB buffer (since log147): about five times faster at boot.
+- The port's own small card writes (logs, program order) go out in batches (since log145).
 - Two shader compilers; with four cores, the second takes only programs nothing is waiting for.
 - New textures are made before the draw loop, decoded on three threads and uploaded as each one is ready. Texture
   storage is pooled, and uploads are staged from Mesa's GART suballocator.
 - Large allocations come from newlib's allocator and small ones from rpmalloc, so freed large blocks merge.
+
+Several of these changes came from the LEGO LOTR port (lotr360-nx), built on this runtime, and were measured again here.
 
 **Next:** we are studying a move from OpenGL on Mesa to deko3d, the Switch's native graphics library, for a broader
 gain.

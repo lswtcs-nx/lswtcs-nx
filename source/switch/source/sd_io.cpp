@@ -1,5 +1,5 @@
 // Copied from lotr360-nx source/switch/source/sd_io.cpp (LOTR builds 272-274) on 10 December 2026; LOTR's comments kept.
-// In TCS: LSWTCS_SDIO (census, off), LSWTCS_NVC0BUF (256 KB buffer for lsw_nvc0.bin, off), LSWTCS_WRITEBATCH (our small
+// In TCS: LSWTCS_SDIO (census, off), LSWTCS_NVC0BUF (256 KB buffer for lsw_nvc0.bin, on from log147), LSWTCS_WRITEBATCH (our small
 // writes batched, on from log145 (run 134); LSWTCS_WRITEAB=1 = A/B by minute). TCS's own evidence: slow GPU submits in 42 of 43 archived handheld
 // sessions (run 131), the title menu's stall left as a known issue (run 133).
 // Build 272: a census of the SD card traffic, per thread and minute (LSWTCS_SDIO=1, off by default).
@@ -161,7 +161,8 @@ void lsw_sdio_env_ready() {
     const char* e = getenv("LSWTCS_SDIO");
     g_on.store(e && e[0] == '1', std::memory_order_relaxed);
     const char* b = getenv("LSWTCS_NVC0BUF");
-    g_nvc0buf.store(b && b[0] == '1', std::memory_order_relaxed);   // LOTR build 273: on by default (272p); TCS: off until measured, LSWTCS_NVC0BUF=1
+    // TCS: on from log147 (run 136: lsw_nvc0.bin loaded at 0.040-0.043 ms/KB, against 0.18-0.22 in 15 launches of runs 129-133).
+    g_nvc0buf.store(!b || b[0] != '0', std::memory_order_relaxed);   // LSWTCS_NVC0BUF=0: no buffer
     const char* wb = getenv("LSWTCS_WRITEBATCH");
     const char* wa = getenv("LSWTCS_WRITEAB");
     // Build 274: batched by default (console 273p, A/B by minute: hitch time 1.4 against 13.7 s a minute, 90 % +4.5 .. +20.2;

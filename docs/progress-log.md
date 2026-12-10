@@ -5868,3 +5868,24 @@ together, by visit: 1300+ +7.0 % (-1.4 to +18.4), 300-1300 -4.6 % (-17.4 to +8.9
 **log146:** the packs on by default (`LSWTCS_SDPACK=0` writes files; existing packs are still read). With the real caches, the first
 launch packs the saved programs and Mesa's entries as it reads them (`LSWTCS_SDPACK_MIGRATE`); later launches read the packs.
 `x` leaves the built-in settings (it was there in log145 only) and stays a letter in `hardware-ab.env`.
+
+## Run 136: log146 with the real caches, two launches (handheld, 10 December 2026)
+
+Two launches (`run136-log146`), handheld: the first to the hub and closed (125 s), the second 133 s of play (13 min were asked).
+No crash.
+
+**Shader-cache packs, first real use:**
+- Launch 1 read the saved programs from the files (2,112 queued in 48.1 s) and packed every entry it read: 4,414 entries,
+  40 MB appended over its first two minutes (101 + 52 appends, 60.7 s of card writes on `bg_files`, longest 5.7 s), with 3
+  submits of 100 ms+ (0.74 s). This happens once.
+- Launch 2 read 2,301 programs from `progs.pack` (headers 0.5 s, 4,422 pack reads in 7.1 s) and queued 2,112 in **2.1 s**,
+  against 48.1 s from the files. Menu time lost 630 against 1,705 ms (one launch each; the menu stall varies widely).
+- No bad record and no cut pack in either launch.
+
+**`lsw_nvc0.bin` read buffer (`LSWTCS_NVC0BUF=1`):** 14.4 MB loaded in 574 and 622 ms (0.040-0.043 ms/KB), against 0.18-0.22
+ms/KB in 15 launches of runs 129-133 without it (9.7 MB in ~1.95 s). No overlap.
+
+**State `x`:** 1300+ draws -7.0 % (90 % -16.7 to -0.4; 5 visits a side). Over runs 134-136: +4.8 % (shown), -5.5 % (not),
+-7.0 % (shown): no consistent gain. It stays an unused letter.
+
+**log147:** the read buffer on by default (`LSWTCS_NVC0BUF=0` turns it off); `hardware-ab.env` back to the base state alone.

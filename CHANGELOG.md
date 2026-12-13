@@ -6,23 +6,23 @@ What changes for players in each release. The engineering record behind every ch
 ## v0.6.0 (10 December 2026)
 
 **Performance**
+- Far fewer stutters: saving a new shader no longer holds up the GPU. The shader caches now live in one growing file
+  each (`sdmc:/lswtcs/glprogs2/progs.pack`, `sdmc:/lswtcs/mesacache/lsw_glsl.pack`) instead of thousands of small
+  files. In sessions that alternated both ways every 1-2 minutes, GPU stalls behind SD card writes were 0 s in all 6
+  pack phases, against up to 2.6 s per phase with loose files; saving a shader takes about 7 ms of card time instead of
+  220 ms (longest 5.8 s before).
+- The saved shader list, read in the background after launch, is ready in about 2 s instead of 48 s, so saved shaders
+  are prepared sooner and the SD card is free earlier. The first launch of this version packs the existing files once,
+  in the background (about a minute of card writes); the old files are kept. `LSWTCS_SDPACK=0` in `env.txt` writes
+  loose files again.
+- The app's own small SD card writes (logs, shader order) go out in batches (about 0.4 s of card time per minute
+  instead of 5 s), and the GPU driver's saved translations (`lsw_nvc0.bin`) load about five times faster.
 - Heavy scenes in handheld are faster: the thread that reads the GPU's command stream clears less memory per draw (its
   CPU time -9 % in the test session; frame rate in scenes of 1300+ draws +12.6 %, 90 % interval +1.6 to +30.8 %). The
   game's generated code also stops rewriting the CPU's float mode around vector operations. Both came from the LEGO
   LOTR port, which runs on this same runtime.
 - The GPU command reader may also use the first CPU core when it is idle, so the frame waits less for it (5.9 to
   4.7 ms per heavy frame in handheld, median).
-- Much faster boot with a full shader list: the saved shader programs and the GPU driver's shader cache now live in one
-  growing file each (`sdmc:/lswtcs/glprogs2/progs.pack`, `sdmc:/lswtcs/mesacache/lsw_glsl.pack`) instead of thousands
-  of small files. In the test session the saved programs were read in 2 s instead of 48 s, and saving a new shader
-  costs about 7 ms of SD card time instead of 220 ms; the GPU no longer stalls behind those writes. The first launch
-  of this version packs the existing files once, in the background (about a minute of card writes); the old files are
-  kept. `LSWTCS_SDPACK=0` in `env.txt` writes loose files again.
-- The GPU driver's saved translations (`lsw_nvc0.bin`) load about five times faster, and the app's own small SD card
-  writes (logs, shader order) go out in batches.
-
-**Known issues**
-- On handheld, the title menu can stutter for the first ~20 s after launch (see `docs/known-issues.md`).
 
 ## v0.5.0 (21 November 2026)
 
